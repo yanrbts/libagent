@@ -1,35 +1,26 @@
 /**
  * Copyright (c) 2026 yanrbts
  *
- * Industrial-grade penetration-testing agent wired with lib_error, lib_http,
- * lib_llm, lib_tool, lib_skill, lib_agent, and lib_loop against Docker sandbox.
+ * Industrial-grade penetration-testing agent wired with lib_cfg, lib_error,
+ * lib_http, lib_llm, lib_tool, lib_skill, lib_exec, lib_agent, and lib_loop.
  */
+
 #include "lib_agent.h"
+#include "lib_cfg.h"
 #include "lib_error.h"
+#include "lib_exec.h"
 #include "lib_http.h"
 #include "lib_llm.h"
 #include "lib_loop.h"
 #include "lib_skill.h"
 #include "lib_tool.h"
 #include "util.h"
-#include "cJSON.h"
 
-#include <errno.h>
-#include <sys/wait.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define PENTEST_OLLAMA_URL       "http://192.168.110.16:11434/v1/chat/completions"
-#define PENTEST_OLLAMA_MODEL     "gemma4:e4b"
-#define PENTEST_CONTAINER_ID     "strix-pentest-sandbox"
-#define PENTEST_ALLOWED_SCOPE    "192.168.56.10"
-
-#define PENTEST_MAX_MSGS         48u
-#define PENTEST_TOOL_MAX_OUT     2048u
-#define PENTEST_DEFAULT_CMD_TO_S 90
-#define PENTEST_DEFAULT_LLM_TO_M 180000
-#define PENTEST_DEFAULT_HTT_TO_M 180000
+#define PENTEST_MAX_MSGS 48u
 
 typedef struct pentest_msg_item {
     lib_llm_role_t       role;
@@ -45,14 +36,13 @@ typedef struct pentest_app_ctx {
     const lib_skill_reg_t *skills;
     lib_http_ctx_t        *http;
     lib_llm_ctx_t         *llm;
+    lib_exec_ctx_t        *exec;
     lib_tool_reg_t        *tools;
 
     const char            *agent_name;
     const char            *role_tag;
     const char            *next_agent;
-    const char            *container_id;
     const char            *allowed_scope;
-    int                    cmd_timeout_sec;
 
     int                    task_loaded;
     int                    finalized;
@@ -64,28 +54,90 @@ typedef struct pentest_app_ctx {
     char                   final_report[8192];
 } pentest_app_ctx_t;
 
-static int pentest_parse_positive_int(const char *str, int default_val, int min_val, int max_val)
-{
-    char *endptr = NULL;
-    long  val    = 0L;
+typedef struct pentest_cli_args {
+    const char *cfg_path;
+    const char *target;
+    int         show_help;
+    int         invalid;
+} pentest_cli_args_t;
 
-    if (str == NULL || str[0] == '\0') {
-        return default_val;
-    }
-    errno = 0;
-    val = strtol(str, &endptr, 10);
-    if (errno != 0 || endptr == str || *endptr != '\0') {
-        return default_val;
-    }
-    if (val < (long)min_val) {
-        return min_val;
-    }
-    if (val > (long)max_val) {
-        return max_val;
-    }
-    return (int)val;
+/**
+ * Print CLI usage instructions to standard output.
+ *
+ * @param[in] prog_name  Executable name from argv[0].
+ */
+static void pentest_print_usage(const char *prog_name)
+{
+    const char *name = (prog_name != NULL && prog_name[0] != '\0')
+                           ? prog_name
+                           : "pentest_agent";
+    (void)printf("Usage: %s [-c <config.json>] [target]\n"
+                 "  -c <path>   Path to JSON configuration file\n"
+                 "  -h, --help  Show this help message\n",
+                 name);
 }
 
+/**
+ * Parse command-line options for config file (-c) and optional target argument.
+ *
+ * @param[in]  argc  Argument count from main().
+ * @param[in]  argv  Argument vector from main().
+ * @param[out] out   Parsed CLI arguments structure.
+ * @return           0 on success, -1 on invalid arguments.
+ */
+static int pentest_parse_cli(int argc, char **argv, pentest_cli_args_t *out)
+{
+    int i = 1;
+
+    if (out == NULL) {
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+
+    while (i < argc) {
+        const char *arg = argv[i];
+        if (arg == NULL) {
+            i++;
+            continue;
+        }
+        if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
+            out->show_help = 1;
+            return 0;
+        }
+        if (strcmp(arg, "-c") == 0) {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                (void)fprintf(stderr, "error: option '-c' requires a file path\n");
+                out->invalid = 1;
+                return -1;
+            }
+            out->cfg_path = argv[++i];
+            i++;
+            continue;
+        }
+        if (strncmp(arg, "-c", 2) == 0 && arg[2] != '\0') {
+            out->cfg_path = arg + 2;
+            i++;
+            continue;
+        }
+        if (arg[0] == '-') {
+            (void)fprintf(stderr, "error: unknown option '%s'\n", arg);
+            out->invalid = 1;
+            return -1;
+        }
+        if (out->target == NULL) {
+            out->target = arg;
+        }
+        i++;
+    }
+
+    return 0;
+}
+
+/**
+ * Trim leading and trailing whitespace/newline characters in place.
+ *
+ * @param[in,out] buf  Mutable NUL-terminated string buffer (NULL-safe).
+ */
 static void pentest_trim_str(char *buf)
 {
     size_t len   = 0u;
@@ -108,6 +160,12 @@ static void pentest_trim_str(char *buf)
     }
 }
 
+/**
+ * Route structured library diagnostics to stdout (warnings) or stderr.
+ *
+ * @param[in] err       Diagnostic record emitted by a library component.
+ * @param[in] userdata  Unused context pointer.
+ */
 static void pentest_err_sink(const lib_err_t *err, void *userdata)
 {
     FILE *out = stderr;
@@ -129,6 +187,12 @@ static void pentest_err_sink(const lib_err_t *err, void *userdata)
                   err->msg);
 }
 
+/**
+ * Free an array of LLM tool calls and all owned strings.
+ *
+ * @param[in,out] calls  Tool call array to release (NULL-safe).
+ * @param[in]     cnt    Number of elements in calls.
+ */
 static void pentest_free_calls(lib_llm_tool_call_t *calls, size_t cnt)
 {
     size_t i = 0u;
@@ -144,6 +208,13 @@ static void pentest_free_calls(lib_llm_tool_call_t *calls, size_t cnt)
     free(calls);
 }
 
+/**
+ * Deep-copy an array of LLM tool calls onto the heap.
+ *
+ * @param[in] src  Source tool call array.
+ * @param[in] cnt  Number of elements in src.
+ * @return         Newly allocated copy on success, or NULL on invalid input/OOM.
+ */
 static lib_llm_tool_call_t *pentest_dup_calls(const lib_llm_tool_call_t *src, size_t cnt)
 {
     lib_llm_tool_call_t *dst = NULL;
@@ -185,6 +256,12 @@ static lib_llm_tool_call_t *pentest_dup_calls(const lib_llm_tool_call_t *src, si
     return dst;
 }
 
+/**
+ * Free owned heap members inside a message item array without freeing the array itself.
+ *
+ * @param[in,out] items  Message items to release (NULL-safe).
+ * @param[in]     cnt    Number of items in items.
+ */
 static void pentest_free_msgs(pentest_msg_item_t *items, size_t cnt)
 {
     size_t i = 0u;
@@ -200,8 +277,13 @@ static void pentest_free_msgs(pentest_msg_item_t *items, size_t cnt)
     }
 }
 
-/* Evict oldest complete turn(s) after keep_head so assistant(tool_calls) and
- * corresponding tool messages stay paired. */
+/**
+ * Evict oldest complete turn(s) after the initial system/user pair while keeping
+ * assistant tool_calls aligned with their corresponding tool response messages.
+ *
+ * @param[in,out] ctx  Application context holding message history.
+ * @return             0 on success, or -1 if no evictable turn boundary exists.
+ */
 static int pentest_compact_history(pentest_app_ctx_t *ctx)
 {
     size_t keep_head = (ctx->hist_cnt >= 2u) ? 2u : ctx->hist_cnt;
@@ -217,7 +299,6 @@ static int pentest_compact_history(pentest_app_ctx_t *ctx)
         return -1;
     }
 
-    /* Advance drop_cnt until we land at a non-TOOL message boundary */
     drop_cnt = 1u;
     while (keep_head + drop_cnt < ctx->hist_cnt &&
            ctx->history[keep_head + drop_cnt].role == LIB_LLM_ROLE_TOOL) {
@@ -241,6 +322,18 @@ static int pentest_compact_history(pentest_app_ctx_t *ctx)
     return 0;
 }
 
+/**
+ * Append a message entry to conversation history, compacting when at capacity.
+ *
+ * @param[in,out] ctx           Target context owning history storage.
+ * @param[in]     role          Chat message role.
+ * @param[in]     content       Optional text body.
+ * @param[in]     tool_call_id  Optional tool call identifier for tool responses.
+ * @param[in]     name          Optional tool or speaker name.
+ * @param[in]     calls         Optional tool call descriptors for assistant turns.
+ * @param[in]     call_cnt      Number of elements in calls.
+ * @return                      0 on success, or -1 on error.
+ */
 static int pentest_add_msg(pentest_app_ctx_t          *ctx,
                            lib_llm_role_t               role,
                            const char                  *content,
@@ -297,6 +390,11 @@ static int pentest_add_msg(pentest_app_ctx_t          *ctx,
     return 0;
 }
 
+/**
+ * Reset per-run history, pending tool calls, and task/report state.
+ *
+ * @param[in,out] ctx  Context whose run-scoped state should be cleared (NULL-safe).
+ */
 static void pentest_reset_run_state(pentest_app_ctx_t *ctx)
 {
     if (ctx == NULL) {
@@ -314,7 +412,21 @@ static void pentest_reset_run_state(pentest_app_ctx_t *ctx)
     ctx->final_report[0] = '\0';
 }
 
-/* Bridge lib_http_ctx_t into lib_llm_io_t */
+/**
+ * LLM transport callback sending JSON POST requests via lib_http_ctx_t.
+ *
+ * @param[in]  io_ctx       Pointer to initialized lib_http_ctx_t.
+ * @param[in]  url          Request endpoint URL.
+ * @param[in]  api_key      Optional bearer token.
+ * @param[in]  body_json    Serialized JSON request payload.
+ * @param[in]  body_len     Byte length of body_json.
+ * @param[in]  timeout_ms   Request timeout in milliseconds.
+ * @param[in]  max_resp_sz  Maximum response size hint.
+ * @param[out] out_body     Heap-allocated NUL-terminated response body.
+ * @param[out] out_len      Byte length of *out_body.
+ * @param[out] out_status   HTTP status code returned by server.
+ * @return                  LIB_LLM_OK on success, or a mapped lib_llm_err_t code.
+ */
 static lib_llm_err_t pentest_llm_post_cb(void          *io_ctx,
                                          const char    *url,
                                          const char    *api_key,
@@ -377,176 +489,19 @@ static lib_llm_err_t pentest_llm_post_cb(void          *io_ctx,
     return LIB_LLM_OK;
 }
 
-static int pentest_decode_wait_status(int raw_status)
-{
-    if (raw_status < 0) {
-        return -1;
-    }
-    if (WIFEXITED(raw_status)) {
-        return WEXITSTATUS(raw_status);
-    }
-    if (WIFSIGNALED(raw_status)) {
-        return 128 + WTERMSIG(raw_status);
-    }
-    return -1;
-}
-
-static int pentest_pclose_retry(FILE *fp)
-{
-    int status = -1;
-
-    if (fp == NULL) {
-        return -1;
-    }
-    do {
-        errno  = 0;
-        status = pclose(fp);
-    } while (status < 0 && errno == EINTR);
-    return status;
-}
-
-/* Tool registered in lib_tool: runs a scoped command inside the Docker sandbox */
-static lib_tool_err_t pentest_tool_sandbox_exec(const lib_tool_call_t *call,
-                                                void                  *tool_ctx,
-                                                lib_tool_res_t        *out_res)
-{
-    pentest_app_ctx_t *ctx = (pentest_app_ctx_t *)tool_ctx;
-    cJSON             *root = NULL;
-    cJSON             *jcmd = NULL;
-    const char        *cmd  = NULL;
-    char               quoted[2048];
-    char               docker_cmd[2800];
-    char               out_buf[PENTEST_TOOL_MAX_OUT];
-    FILE              *fp   = NULL;
-    size_t             used = 0u;
-    size_t             i    = 0u;
-    size_t             q    = 0u;
-    int                exit_code = -1;
-    int                oom  = 0;
-    char              *payload = NULL;
-
-    if (ctx == NULL && call != NULL) {
-        ctx = (pentest_app_ctx_t *)call->user_ctx;
-    }
-    if (lib_unlikely(call == NULL || out_res == NULL || ctx == NULL)) {
-        lib_err_emit_msg(LIB_ERR_DOM_TOOL, LIB_ERR_INVALID_ARG,
-                        "sandbox_exec received NULL call, out_res, or context");
-        return LIB_TOOL_ERR_ARG;
-    }
-
-    if (lib_unlikely(ctx->container_id == NULL || ctx->container_id[0] == '\0')) {
-        lib_err_emit_msg(LIB_ERR_DOM_TOOL, LIB_ERR_INVALID_ARG,
-                         "sandbox_exec missing container_id in tool_ctx");
-        return LIB_TOOL_ERR_ARG;
-    }
-
-    root = cJSON_Parse(call->args_json != NULL ? call->args_json : "{}");
-    jcmd = cJSON_IsObject(root) ? cJSON_GetObjectItemCaseSensitive(root, "cmd") : NULL;
-    if (lib_unlikely(!cJSON_IsString(jcmd) || jcmd->valuestring == NULL ||
-                     jcmd->valuestring[0] == '\0')) {
-        if (root != NULL) {
-            cJSON_Delete(root);
-        }
-        payload = lib_strdup_ex("{\"error\":\"missing non-empty 'cmd' string\"}", &oom);
-        if (lib_unlikely(oom || payload == NULL)) {
-            return LIB_TOOL_ERR_MEM;
-        }
-        out_res->content  = payload;
-        out_res->is_error = 1;
-        return LIB_TOOL_OK;
-    }
-    cmd = jcmd->valuestring;
-
-    /* Enforce target scope so sandbox commands stay within authorized target */
-    if (ctx->allowed_scope == NULL || ctx->allowed_scope[0] == '\0' ||
-        strstr(cmd, ctx->allowed_scope) == NULL) {
-        cJSON_Delete(root);
-        (void)snprintf(out_buf, sizeof(out_buf),
-                       "{\"error\":\"command outside allowed scope\",\"scope\":\"%s\"}",
-                       ctx->allowed_scope ? ctx->allowed_scope : "");
-        payload = lib_strdup_ex(out_buf, &oom);
-        if (lib_unlikely(oom || payload == NULL)) {
-            return LIB_TOOL_ERR_MEM;
-        }
-        out_res->content  = payload;
-        out_res->is_error = 1;
-        return LIB_TOOL_OK;
-    }
-
-    for (i = 0u; cmd[i] != '\0' && q + 4u < sizeof(quoted); i++) {
-        if (cmd[i] == '\'') {
-            memcpy(&quoted[q], "'\\''", 4u);
-            q += 4u;
-        } else {
-            quoted[q++] = cmd[i];
-        }
-    }
-    quoted[q] = '\0';
-    cJSON_Delete(root);
-
-    (void)snprintf(docker_cmd, sizeof(docker_cmd),
-                   "timeout %d docker exec %s /bin/sh -c '%s' 2>&1",
-                   ctx->cmd_timeout_sec > 0 ? ctx->cmd_timeout_sec : PENTEST_DEFAULT_CMD_TO_S,
-                   ctx->container_id,
-                   quoted);
-
-    fp = popen(docker_cmd, "r");
-    if (lib_unlikely(fp == NULL)) {
-        lib_err_emit_msg(LIB_ERR_DOM_TOOL, LIB_ERR_IO,
-                         "failed to invoke docker exec for sandbox");
-        return LIB_TOOL_ERR_EXEC;
-    }
-
-    out_buf[0] = '\0';
-    while (!feof(fp) && used + 1u < sizeof(out_buf)) {
-        size_t n = fread(out_buf + used, 1u, sizeof(out_buf) - 1u - used, fp);
-        if (n == 0u) {
-            if (ferror(fp) && errno == EINTR) {
-                clearerr(fp);
-                continue;
-            }
-            break;
-        }
-        used += n;
-        out_buf[used] = '\0';
-    }
-
-    exit_code = pentest_decode_wait_status(pentest_pclose_retry(fp));
-
-    {
-        cJSON *wrap     = cJSON_CreateObject();
-        char  *json_str = NULL;
-
-        if (wrap != NULL) {
-            cJSON_AddNumberToObject(wrap, "exit_code", exit_code);
-            cJSON_AddStringToObject(wrap, "output", out_buf);
-            json_str = cJSON_PrintUnformatted(wrap);
-            cJSON_Delete(wrap);
-        }
-        if (json_str != NULL) {
-            payload = lib_strdup_ex(json_str, &oom);
-            free(json_str);
-        } else {
-            payload = lib_strdup_ex(out_buf, &oom);
-        }
-    }
-
-    if (lib_unlikely(oom || payload == NULL)) {
-        return LIB_TOOL_ERR_MEM;
-    }
-
-    out_res->content  = payload;
-    out_res->is_error = (exit_code == 0) ? 0 : 1;
-    return LIB_TOOL_OK;
-}
-
-/* Pull initial TASK / HANDOFF from this agent's loop inbox and seed conversation */
+/**
+ * Pull a task message from the agent loop inbox once and seed initial prompts.
+ *
+ * @param[in,out] ctx  Agent application context.
+ * @return             0 on success or when no task is queued, -1 on OOM.
+ */
 static int pentest_consume_inbox_if_needed(pentest_app_ctx_t *ctx)
 {
     lib_loop_msg_t msg;
     char           sys_buf[2048];
     char           user_buf[1024];
     const char    *skill_hint = "";
+    size_t         n          = 0u;
 
     if (ctx->task_loaded || ctx->loop == NULL || ctx->agent_name == NULL) {
         return 0;
@@ -557,16 +512,12 @@ static int pentest_consume_inbox_if_needed(pentest_app_ctx_t *ctx)
         return 0;
     }
 
-    {
-        size_t n = (msg.len < sizeof(ctx->target) - 1u)
-                       ? msg.len
-                       : (sizeof(ctx->target) - 1u);
-        if (msg.payload != NULL && n > 0u) {
-            memcpy(ctx->target, msg.payload, n);
-        }
-        ctx->target[n] = '\0';
-        pentest_trim_str(ctx->target);
+    n = (msg.len < sizeof(ctx->target) - 1u) ? msg.len : (sizeof(ctx->target) - 1u);
+    if (msg.payload != NULL && n > 0u) {
+        memcpy(ctx->target, msg.payload, n);
     }
+    ctx->target[n] = '\0';
+    pentest_trim_str(ctx->target);
     lib_loop_msg_cleanup(&msg);
 
     if (ctx->target[0] == '\0') {
@@ -574,12 +525,12 @@ static int pentest_consume_inbox_if_needed(pentest_app_ctx_t *ctx)
     }
 
     if (ctx->skills != NULL) {
-        skill_hint = ctx->role_tag ? ctx->role_tag : "pentest";
+        skill_hint = (ctx->role_tag != NULL) ? ctx->role_tag : "pentest";
     }
 
     (void)snprintf(sys_buf, sizeof(sys_buf),
                    "You are a disciplined penetration testing agent (%s). "
-                   "Authorized scope: %s. Use sandbox_exec for authorized probes, "
+                   "Authorized scope: %s. Use sandbox_exec for authorized commands, "
                    "keep commands concise and targeted, and provide a structured "
                    "summary when complete.",
                    skill_hint,
@@ -599,6 +550,16 @@ static int pentest_consume_inbox_if_needed(pentest_app_ctx_t *ctx)
     return 0;
 }
 
+/**
+ * Agent LLM turn callback advancing conversation state and capturing tool calls
+ * or the final report.
+ *
+ * @param[in]  user_ctx    Pointer to pentest_app_ctx_t.
+ * @param[in]  agent_name  Executing agent name.
+ * @param[in]  step_idx    Current step index.
+ * @param[out] out_kind    Next turn kind (tool execution or final output).
+ * @return                 LIB_AGENT_OK on success, or a negative lib_agent_err_t code.
+ */
 static lib_agent_err_t pentest_on_llm(void                  *user_ctx,
                                       const char            *agent_name,
                                       size_t                 step_idx,
@@ -704,6 +665,16 @@ static lib_agent_err_t pentest_on_llm(void                  *user_ctx,
     return LIB_AGENT_OK;
 }
 
+/**
+ * Agent tool callback executing queued tool calls through lib_tool_reg_t.
+ *
+ * @param[in]  user_ctx    Pointer to pentest_app_ctx_t.
+ * @param[in]  agent_name  Executing agent name.
+ * @param[in]  step_idx    Current step index.
+ * @param[out] out_calls   Number of tool calls executed in this turn.
+ * @param[out] out_errors  Number of tool calls that errored.
+ * @return                 LIB_AGENT_OK on success, or a negative lib_agent_err_t code.
+ */
 static lib_agent_err_t pentest_on_tools(void       *user_ctx,
                                         const char *agent_name,
                                         size_t      step_idx,
@@ -727,7 +698,7 @@ static lib_agent_err_t pentest_on_tools(void       *user_ctx,
 
     for (i = 0u; i < ctx->pending_cnt; i++) {
         lib_tool_res_t t_res;
-        lib_tool_err_t trc = LIB_TOOL_OK;
+        lib_tool_err_t trc     = LIB_TOOL_OK;
         const char    *content = "{\"error\":\"empty tool result\"}";
 
         memset(&t_res, 0, sizeof(t_res));
@@ -763,6 +734,14 @@ static lib_agent_err_t pentest_on_tools(void       *user_ctx,
     return LIB_AGENT_OK;
 }
 
+/**
+ * Step telemetry callback logging agent transitions.
+ *
+ * @param[in] user_ctx    Unused context pointer.
+ * @param[in] agent_name  Executing agent name.
+ * @param[in] info        Step metrics snapshot.
+ * @return                0 to continue loop execution.
+ */
 static int pentest_on_step(void                        *user_ctx,
                            const char                  *agent_name,
                            const lib_agent_step_info_t *info)
@@ -779,177 +758,224 @@ static int pentest_on_step(void                        *user_ctx,
     return 0;
 }
 
-int main(int argc, char **argv)
+/**
+ * Tear down agent, loop, tool registry, sandbox executor, LLM, HTTP handles,
+ * and configuration memory in reverse dependency order.
+ *
+ * @param[in,out] ctx    Application context owning subsystem handles (NULL-safe).
+ * @param[in,out] agent  Agent handle to destroy (NULL-safe).
+ * @param[in,out] cfg    Configuration structure to free (NULL-safe).
+ */
+static void pentest_teardown(pentest_app_ctx_t *ctx,
+                             lib_agent_t       *agent,
+                             lib_cfg_t         *cfg)
 {
-    pentest_app_ctx_t ctx;
-    lib_http_cfg_t    hcfg;
-    lib_llm_cfg_t     lcfg;
-    lib_tool_reg_t   *treg      = NULL;
-    lib_tool_spec_t   tspec;
-    lib_agent_t      *agent     = NULL;
-    lib_agent_cfg_t   acfg;
-    lib_agent_ops_t   aops;
-    lib_loop_t       *loop      = NULL;
-    lib_loop_cfg_t    loop_cfg;
-    lib_loop_ops_t    loop_ops;
-    lib_loop_err_t    lrc       = LIB_LOOP_OK;
+    if (agent != NULL) {
+        lib_agent_free(agent);
+    }
+    if (ctx != NULL) {
+        pentest_reset_run_state(ctx);
+        if (ctx->loop != NULL) {
+            lib_loop_free(ctx->loop);
+            ctx->loop   = NULL;
+            ctx->skills = NULL;
+        }
+        if (ctx->tools != NULL) {
+            lib_tool_free(ctx->tools);
+            ctx->tools = NULL;
+        }
+        if (ctx->exec != NULL) {
+            lib_exec_free(ctx->exec);
+            ctx->exec = NULL;
+        }
+        if (ctx->llm != NULL) {
+            lib_llm_close(ctx->llm);
+            ctx->llm = NULL;
+        }
+        if (ctx->http != NULL) {
+            lib_http_close(ctx->http);
+            ctx->http = NULL;
+        }
+    }
+    lib_cfg_free(cfg);
+}
 
-    const char       *model     = PENTEST_OLLAMA_MODEL;
-    const char       *endpoint  = PENTEST_OLLAMA_URL;
-    const char       *container = PENTEST_CONTAINER_ID;
-    const char       *scope     = PENTEST_ALLOWED_SCOPE;
-    const char       *target    = PENTEST_ALLOWED_SCOPE;
-    const char       *env_str   = NULL;
-    int               http_to_m = PENTEST_DEFAULT_HTT_TO_M;
-    int               llm_to_m  = PENTEST_DEFAULT_LLM_TO_M;
-    int               cmd_to_s  = PENTEST_DEFAULT_CMD_TO_S;
+/**
+ * Register built-in tools and apply any matching per-tool config overrides.
+ *
+ * @param[in,out] tools  Initialized tool registry.
+ * @param[in]     exec   Sandbox executor context passed as tool_ctx.
+ * @param[in]     cfg    Loaded configuration containing optional tool overrides.
+ * @return               0 on success, -1 on failure.
+ */
+static int pentest_register_tools(lib_tool_reg_t  *tools,
+                                  lib_exec_ctx_t  *exec,
+                                  const lib_cfg_t *cfg)
+{
+    lib_tool_spec_t                tspec;
+    const lib_cfg_tool_override_t *ov = NULL;
 
-    memset(&ctx, 0, sizeof(ctx));
-    memset(&hcfg, 0, sizeof(hcfg));
-    memset(&lcfg, 0, sizeof(lcfg));
+    if (tools == NULL || exec == NULL || cfg == NULL) {
+        return -1;
+    }
+
     memset(&tspec, 0, sizeof(tspec));
-    memset(&acfg, 0, sizeof(acfg));
-    memset(&aops, 0, sizeof(aops));
-    memset(&loop_cfg, 0, sizeof(loop_cfg));
-    memset(&loop_ops, 0, sizeof(loop_ops));
-
-    lib_err_set_log_sink(pentest_err_sink, NULL);
-
-    if ((env_str = getenv("OLLAMA_MODEL")) != NULL && env_str[0] != '\0') {
-        model = env_str;
-    }
-    if ((env_str = getenv("OLLAMA_URL")) != NULL && env_str[0] != '\0') {
-        endpoint = env_str;
-    }
-    if ((env_str = getenv("PENTEST_CONTAINER")) != NULL && env_str[0] != '\0') {
-        container = env_str;
-    }
-    if ((env_str = getenv("PENTEST_SCOPE")) != NULL && env_str[0] != '\0') {
-        scope = env_str;
-    }
-    http_to_m = pentest_parse_positive_int(getenv("HTTP_TIMEOUT_MS"),
-                                           PENTEST_DEFAULT_HTT_TO_M, 1000, 600000);
-    llm_to_m  = pentest_parse_positive_int(getenv("OLLAMA_TIMEOUT_MS"),
-                                           PENTEST_DEFAULT_LLM_TO_M, 1000, 600000);
-    cmd_to_s  = pentest_parse_positive_int(getenv("PENTEST_CMD_TIMEOUT_S"),
-                                           PENTEST_DEFAULT_CMD_TO_S, 1, 3600);
-    if (argc > 1 && argv[1][0] != '\0') {
-        target = argv[1];
-    }
-
-    ctx.agent_name      = "pentest_worker";
-    ctx.role_tag        = "pentest_recon";
-    ctx.next_agent      = NULL;
-    ctx.container_id    = container;
-    ctx.allowed_scope   = scope;
-    ctx.cmd_timeout_sec = cmd_to_s;
-
-    hcfg.timeout_ms = http_to_m;
-    ctx.http = lib_http_open(&hcfg);
-    if (lib_unlikely(ctx.http == NULL)) {
-        return 1;
-    }
-
-    lcfg.io.post     = pentest_llm_post_cb;
-    lcfg.io.ctx      = ctx.http;
-    lcfg.endpoint    = endpoint;
-    lcfg.model       = model;
-    lcfg.timeout_ms  = llm_to_m;
-    lcfg.temperature = 0.1;
-
-    ctx.llm = lib_llm_open(&lcfg);
-    if (lib_unlikely(ctx.llm == NULL)) {
-        lib_http_close(ctx.http);
-        return 1;
-    }
-
-    treg = lib_tool_new();
-    if (lib_unlikely(treg == NULL)) {
-        lib_llm_close(ctx.llm);
-        lib_http_close(ctx.http);
-        return 1;
-    }
-
-    /* If lib_tool_spec_t carries a tool-specific context field (e.g. .ctx / .user_ctx),
-     * bind &ctx there as well in case lib_tool_exec_call ignores its 3rd argument. */
     tspec.name        = "sandbox_exec";
     tspec.desc        = "Execute an authorized command inside the isolated Docker pentest sandbox";
     tspec.schema_json = "{\"type\":\"object\",\"properties\":{\"cmd\":{\"type\":\"string\",\"description\":\"Shell command to run in sandbox\"}},\"required\":[\"cmd\"]}";
     tspec.tag         = "pentest";
     tspec.enabled     = 1;
-    tspec.fn          = pentest_tool_sandbox_exec;
-    tspec.tool_ctx    = &ctx;
+    tspec.fn          = lib_exec_tool_sandbox_exec;
+    tspec.tool_ctx    = exec;
 
-    if (lib_unlikely(lib_tool_add(treg, &tspec) != LIB_TOOL_OK)) {
-        lib_tool_free(treg);
-        lib_llm_close(ctx.llm);
-        lib_http_close(ctx.http);
+    ov = lib_cfg_find_tool_override(cfg, tspec.name);
+    if (ov != NULL) {
+        if (ov->desc != NULL && ov->desc[0] != '\0') {
+            tspec.desc = ov->desc;
+        }
+        if (ov->tag != NULL && ov->tag[0] != '\0') {
+            tspec.tag = ov->tag;
+        }
+        if (ov->has_enabled) {
+            tspec.enabled = ov->enabled;
+        }
+    }
+
+    if (lib_unlikely(lib_tool_add(tools, &tspec) != LIB_TOOL_OK)) {
+        return -1;
+    }
+    return 0;
+}
+
+/**
+ * Program entry point loading JSON config via -c and wiring HTTP, LLM, exec,
+ * tool registry, agent, and loop subsystems.
+ *
+ * @param[in] argc  Argument count.
+ * @param[in] argv  Argument vector (-c <config.json> [target]).
+ * @return          0 on successful loop completion, non-zero otherwise.
+ */
+int main(int argc, char **argv)
+{
+    pentest_cli_args_t cli;
+    pentest_app_ctx_t  ctx;
+    lib_cfg_t          cfg;
+    lib_agent_t       *agent    = NULL;
+    lib_agent_ops_t    aops;
+    lib_loop_ops_t     loop_ops;
+    lib_cfg_err_t      crc      = LIB_CFG_OK;
+    lib_loop_err_t     lrc      = LIB_LOOP_OK;
+    const char        *target   = NULL;
+    int                cfg_init = 0;
+    int                rc       = 1;
+
+    memset(&cli, 0, sizeof(cli));
+    memset(&ctx, 0, sizeof(ctx));
+    memset(&cfg, 0, sizeof(cfg));
+    memset(&aops, 0, sizeof(aops));
+    memset(&loop_ops, 0, sizeof(loop_ops));
+
+    lib_err_set_log_sink(pentest_err_sink, NULL);
+
+    if (pentest_parse_cli(argc, argv, &cli) != 0) {
+        pentest_print_usage(argv[0]);
         return 1;
     }
-    ctx.tools = treg;
+    if (cli.show_help) {
+        pentest_print_usage(argv[0]);
+        return 0;
+    }
 
-    loop_cfg.max_total_steps = 24u;
-    loop = lib_loop_new(&loop_cfg, &loop_ops);
-    if (lib_unlikely(loop == NULL)) {
-        lib_tool_free(treg);
-        lib_llm_close(ctx.llm);
-        lib_http_close(ctx.http);
+    crc = lib_cfg_init_defaults(&cfg);
+    if (lib_unlikely(crc != LIB_CFG_OK)) {
+        (void)fprintf(stderr, "error: failed to initialize default config (%d)\n", (int)crc);
         return 1;
     }
-    ctx.loop   = loop;
-    ctx.skills = lib_loop_skills(loop);
+    cfg_init = 1;
 
-    acfg.name             = ctx.agent_name;
-    acfg.role_tag         = ctx.role_tag;
-    acfg.max_steps        = 12u;
-    acfg.stop_on_tool_err = 0;
-    acfg.user_ctx         = &ctx;
+    if (cli.cfg_path != NULL) {
+        crc = lib_cfg_load_file(cli.cfg_path, &cfg);
+        if (lib_unlikely(crc != LIB_CFG_OK)) {
+            (void)fprintf(stderr, "error: failed to load config '%s' (%d)\n",
+                          cli.cfg_path, (int)crc);
+            goto cleanup;
+        }
+    }
 
+    target = (cli.target != NULL && cli.target[0] != '\0')
+                 ? cli.target
+                 : cfg.exec.allowed_scope;
+    if (target == NULL || target[0] == '\0') {
+        target = "127.0.0.1";
+    }
+
+    ctx.agent_name    = cfg.agent.name;
+    ctx.role_tag      = cfg.agent.role_tag;
+    ctx.next_agent    = cfg.next_agent;
+    ctx.allowed_scope = cfg.exec.allowed_scope;
+
+    ctx.http = lib_http_open(&cfg.http);
+    if (lib_unlikely(ctx.http == NULL)) {
+        goto cleanup;
+    }
+
+    cfg.llm.io.post = pentest_llm_post_cb;
+    cfg.llm.io.ctx  = ctx.http;
+    ctx.llm = lib_llm_open(&cfg.llm);
+    if (lib_unlikely(ctx.llm == NULL)) {
+        goto cleanup;
+    }
+
+    ctx.exec = lib_exec_new(&cfg.exec);
+    if (lib_unlikely(ctx.exec == NULL)) {
+        goto cleanup;
+    }
+
+    ctx.tools = lib_tool_new();
+    if (lib_unlikely(ctx.tools == NULL)) {
+        goto cleanup;
+    }
+    if (lib_unlikely(pentest_register_tools(ctx.tools, ctx.exec, &cfg) != 0)) {
+        goto cleanup;
+    }
+
+    cfg.loop.shared_ctx = &ctx;
+    cfg.loop.user_ctx   = &ctx;
+    ctx.loop = lib_loop_new(&cfg.loop, &loop_ops);
+    if (lib_unlikely(ctx.loop == NULL)) {
+        goto cleanup;
+    }
+    ctx.skills = lib_loop_skills(ctx.loop);
+
+    cfg.agent.user_ctx = &ctx;
     aops.on_llm   = pentest_on_llm;
     aops.on_tools = pentest_on_tools;
     aops.on_step  = pentest_on_step;
 
-    agent = lib_agent_new(&acfg, &aops);
+    agent = lib_agent_new(&cfg.agent, &aops);
     if (lib_unlikely(agent == NULL)) {
-        lib_loop_free(loop);
-        lib_tool_free(treg);
-        lib_llm_close(ctx.llm);
-        lib_http_close(ctx.http);
-        return 1;
+        goto cleanup;
     }
 
-    if (lib_unlikely(lib_loop_attach(loop, agent, 1, NULL) != LIB_LOOP_OK)) {
-        lib_agent_free(agent);
-        lib_loop_free(loop);
-        lib_tool_free(treg);
-        lib_llm_close(ctx.llm);
-        lib_http_close(ctx.http);
-        return 1;
+    if (lib_unlikely(lib_loop_attach(ctx.loop, agent, 1, NULL) != LIB_LOOP_OK)) {
+        goto cleanup;
     }
 
-    if (lib_unlikely(lib_loop_send(loop, "orchestrator", ctx.agent_name,
+    if (lib_unlikely(lib_loop_send(ctx.loop, "orchestrator", ctx.agent_name,
                                    LIB_LOOP_MSG_TASK, target, strlen(target),
                                    1, NULL) != LIB_LOOP_OK)) {
-        lib_agent_free(agent);
-        lib_loop_free(loop);
-        lib_tool_free(treg);
-        lib_llm_close(ctx.llm);
-        lib_http_close(ctx.http);
-        return 1;
+        goto cleanup;
     }
 
-    lrc = lib_loop_run(loop, NULL);
+    lrc = lib_loop_run(ctx.loop, NULL);
     (void)printf("loop finished: rc=%d agent_state=%s\n",
                  (int)lrc, lib_agent_state_str(lib_agent_state(agent)));
     if (ctx.final_report[0] != '\0') {
         (void)printf("\n=== Pentest Report ===\n%s\n", ctx.final_report);
     }
+    rc = (lrc == LIB_LOOP_OK) ? 0 : 1;
 
-    pentest_reset_run_state(&ctx);
-    lib_agent_free(agent);
-    lib_loop_free(loop);
-    lib_tool_free(treg);
-    lib_llm_close(ctx.llm);
-    lib_http_close(ctx.http);
-    return (lrc == LIB_LOOP_OK) ? 0 : 1;
+cleanup:
+    pentest_teardown(&ctx, agent, cfg_init ? &cfg : NULL);
+    return rc;
 }

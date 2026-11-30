@@ -1,0 +1,50 @@
+{
+  "http": {
+    "timeout_ms": 180000,
+    "max_resp_sz": 1048576,
+    "max_hdr_cnt": 64,
+    "poll_step_ms": 50,
+    "ca_path": "",
+    "tls_skip_verify": false
+  },
+  "llm": {
+    "endpoint": "http://192.168.110.16:11434/v1/chat/completions",
+    "api_key": "",
+    "model": "gemma4:e4b",
+    "timeout_ms": 180000,
+    "max_resp_sz": 1048576,
+    "temperature": 0.1,
+    "max_tokens": 0
+  },
+  "exec": {
+    "container_id": "strix-pentest-sandbox",
+    "allowed_scope": "192.168.56.10",
+    "scope_mode": "contains",
+    "default_timeout_s": 90,
+    "default_max_out": 16384,
+    "hard_max_out": 262144
+  },
+  "agent": {
+    "name": "pentest_worker",
+    "role_tag": "pentest_recon",
+    "max_steps": 12,
+    "stop_on_tool_err": false,
+    "next_agent": ""
+  },
+  "loop": {
+    "name": "pentest_loop",
+    "max_total_steps": 24,
+    "max_inbox_msgs": 64,
+    "stop_on_err": false
+  },
+  "tools": [
+    {
+      "name": "sandbox_exec",
+      "desc": "Execute an authorized command inside the isolated Docker sandbox",
+      "tag": "pentest",
+      "enabled": true,
+      "timeout_s": 90,
+      "max_out_b": 16384
+    }
+  ]
+}
