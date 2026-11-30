@@ -55,13 +55,15 @@ typedef struct lib_exec_cfg {
 typedef struct lib_exec_ctx lib_exec_ctx_t;
 
 /**
- * Per-invocation command execution request parameters.
+ * Per-invocation structured command execution request parameters.
  */
 typedef struct lib_exec_req {
-    const char *cmd;              /* Shell command string executed inside the sandbox */
-    int         timeout_s;        /* Command timeout in seconds (<=0 uses context default) */
-    size_t      max_output_bytes; /* Per-call output cap in bytes (0 uses context default) */
-    int         override_scope;   /* -1: use context mode; 0: skip check; >0: force check */
+    const char        *target;           /* Primary target: IP, CIDR, hostname, or URL */
+    const char *const *argv;             /* Optional NULL-terminated argument vector */
+    const char        *cmd;              /* Shell command string executed inside the sandbox */
+    int                timeout_s;        /* Command timeout in seconds (<=0 uses context default) */
+    size_t             max_output_bytes; /* Per-call output cap in bytes (0 uses context default) */
+    int                override_scope;   /* -1: use context mode; 0: skip check; >0: force check */
 } lib_exec_req_t;
 
 /**

@@ -334,8 +334,8 @@ static void test_http_real_https_get(void)
 
 #if defined(MG_TLS) && (MG_TLS != MG_TLS_NONE)
     if (rc != LIB_HTTP_OK) {
-        printf("  [warn] real HTTPS request failed (%s): %s\n",
-               lib_http_strerror(rc), errbuf);
+        printf("  [warn] real HTTPS request failed (%s)\n",
+               lib_http_strerror(rc));
     }
     TEST_ASSERT_EQUAL_INT(LIB_HTTP_OK, rc);
     TEST_ASSERT_TRUE(res.status_code >= 200 && res.status_code < 400);

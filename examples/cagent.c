@@ -16,6 +16,7 @@
 #include "lib_tool.h"
 #include "util.h"
 
+#include <getopt.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,35 +32,32 @@ typedef struct pentest_msg_item {
     size_t               tool_count;
 } pentest_msg_item_t;
 
+/**
+ * Runtime application context holding subsystem handles, configuration references,
+ * conversation state, and execution results for a penetration-testing agent run.
+ */
 typedef struct pentest_app_ctx {
-    lib_loop_t            *loop;
-    const lib_skill_reg_t *skills;
-    lib_http_ctx_t        *http;
-    lib_llm_ctx_t         *llm;
-    lib_exec_ctx_t        *exec;
-    lib_tool_reg_t        *tools;
+    lib_loop_t            *loop;          /* Event/execution loop scheduling agent steps and messages */
+    const lib_skill_reg_t *skills;        /* Borrowed skill registry associated with the loop (do not free directly) */
+    lib_http_ctx_t        *http;          /* HTTP client context used for outbound LLM requests */
+    lib_llm_ctx_t         *llm;           /* LLM client context managing chat completion calls */
+    lib_exec_ctx_t        *exec;          /* Sandbox command execution context with scope and resource limits */
+    lib_tool_reg_t        *tools;         /* Tool registry holding callable tools (such as sandbox_exec) */
 
-    const char            *agent_name;
-    const char            *role_tag;
-    const char            *next_agent;
-    const char            *allowed_scope;
+    const char            *agent_name;    /* Logical name of this agent in the loop; non-NULL during run */
+    const char            *role_tag;      /* Role/skill tag injected into prompt/context; optional */
+    const char            *next_agent;    /* Downstream agent name for handoff messages; optional */
+    const char            *allowed_scope; /* Authorized target/scope string for prompts and scope checks */
 
-    int                    task_loaded;
-    int                    finalized;
-    char                   target[256];
-    pentest_msg_item_t     history[PENTEST_MAX_MSGS];
-    size_t                 hist_cnt;
-    lib_llm_tool_call_t   *pending_calls;
-    size_t                 pending_cnt;
-    char                   final_report[8192];
+    int                    task_loaded;   /* Non-zero once initial task and system/user prompts are seeded */
+    int                    finalized;     /* Non-zero once a final assistant response has been produced */
+    char                   target[256];   /* Normalized target string popped from the agent inbox */
+    pentest_msg_item_t     history[PENTEST_MAX_MSGS]; /* Ordered chat history (system, user, assistant, tool) */
+    size_t                 hist_cnt;      /* Number of active entries currently stored in history */
+    lib_llm_tool_call_t   *pending_calls; /* Heap array of tool calls awaiting execution in the current turn */
+    size_t                 pending_cnt;   /* Number of elements in pending_calls */
+    char                   final_report[8192]; /* Buffer storing the final summary/report text */
 } pentest_app_ctx_t;
-
-typedef struct pentest_cli_args {
-    const char *cfg_path;
-    const char *target;
-    int         show_help;
-    int         invalid;
-} pentest_cli_args_t;
 
 /**
  * Print CLI usage instructions to standard output.
@@ -70,67 +68,11 @@ static void pentest_print_usage(const char *prog_name)
 {
     const char *name = (prog_name != NULL && prog_name[0] != '\0')
                            ? prog_name
-                           : "pentest_agent";
+                           : "cagent";
     (void)printf("Usage: %s [-c <config.json>] [target]\n"
-                 "  -c <path>   Path to JSON configuration file\n"
-                 "  -h, --help  Show this help message\n",
+                 "  -c, --config <path>  Path to JSON configuration file\n"
+                 "  -h, --help           Show this help message\n",
                  name);
-}
-
-/**
- * Parse command-line options for config file (-c) and optional target argument.
- *
- * @param[in]  argc  Argument count from main().
- * @param[in]  argv  Argument vector from main().
- * @param[out] out   Parsed CLI arguments structure.
- * @return           0 on success, -1 on invalid arguments.
- */
-static int pentest_parse_cli(int argc, char **argv, pentest_cli_args_t *out)
-{
-    int i = 1;
-
-    if (out == NULL) {
-        return -1;
-    }
-    memset(out, 0, sizeof(*out));
-
-    while (i < argc) {
-        const char *arg = argv[i];
-        if (arg == NULL) {
-            i++;
-            continue;
-        }
-        if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
-            out->show_help = 1;
-            return 0;
-        }
-        if (strcmp(arg, "-c") == 0) {
-            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
-                (void)fprintf(stderr, "error: option '-c' requires a file path\n");
-                out->invalid = 1;
-                return -1;
-            }
-            out->cfg_path = argv[++i];
-            i++;
-            continue;
-        }
-        if (strncmp(arg, "-c", 2) == 0 && arg[2] != '\0') {
-            out->cfg_path = arg + 2;
-            i++;
-            continue;
-        }
-        if (arg[0] == '-') {
-            (void)fprintf(stderr, "error: unknown option '%s'\n", arg);
-            out->invalid = 1;
-            return -1;
-        }
-        if (out->target == NULL) {
-            out->target = arg;
-        }
-        i++;
-    }
-
-    return 0;
 }
 
 /**
@@ -822,7 +764,17 @@ static int pentest_register_tools(lib_tool_reg_t  *tools,
     memset(&tspec, 0, sizeof(tspec));
     tspec.name        = "sandbox_exec";
     tspec.desc        = "Execute an authorized command inside the isolated Docker pentest sandbox";
-    tspec.schema_json = "{\"type\":\"object\",\"properties\":{\"cmd\":{\"type\":\"string\",\"description\":\"Shell command to run in sandbox\"}},\"required\":[\"cmd\"]}";
+    tspec.schema_json =
+    "{"
+      "\"type\":\"object\","
+      "\"properties\":{"
+        "\"target\":{\"type\":\"string\",\"description\":\"Authorized primary target (IP, CIDR, hostname, or URL) within allowed scope\"},"
+        "\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional command argument list (preferred over raw cmd to avoid shell quoting issues), e.g. [\\\"nmap\\\",\\\"-sV\\\",\\\"<target>\\\"]\"},"
+        "\"cmd\":{\"type\":\"string\",\"description\":\"Shell command to run in sandbox when compound/pipe/redirection is needed\"}"
+      "},"
+      "\"required\":[\"target\"]"
+    "}";
+
     tspec.tag         = "pentest";
     tspec.enabled     = 1;
     tspec.fn          = lib_exec_tool_sandbox_exec;
@@ -848,8 +800,8 @@ static int pentest_register_tools(lib_tool_reg_t  *tools,
 }
 
 /**
- * Program entry point loading JSON config via -c and wiring HTTP, LLM, exec,
- * tool registry, agent, and loop subsystems.
+ * Program entry point parsing CLI options with getopt_long, loading JSON config,
+ * and wiring HTTP, LLM, exec, tool registry, agent, and loop subsystems.
  *
  * @param[in] argc  Argument count.
  * @param[in] argv  Argument vector (-c <config.json> [target]).
@@ -857,19 +809,25 @@ static int pentest_register_tools(lib_tool_reg_t  *tools,
  */
 int main(int argc, char **argv)
 {
-    pentest_cli_args_t cli;
-    pentest_app_ctx_t  ctx;
-    lib_cfg_t          cfg;
-    lib_agent_t       *agent    = NULL;
-    lib_agent_ops_t    aops;
-    lib_loop_ops_t     loop_ops;
-    lib_cfg_err_t      crc      = LIB_CFG_OK;
-    lib_loop_err_t     lrc      = LIB_LOOP_OK;
-    const char        *target   = NULL;
-    int                cfg_init = 0;
-    int                rc       = 1;
+    static const struct option long_opts[] = {
+        { "config", required_argument, NULL, 'c' },
+        { "help",   no_argument,       NULL, 'h' },
+        { NULL,     0,                 NULL, 0   }
+    };
 
-    memset(&cli, 0, sizeof(cli));
+    pentest_app_ctx_t ctx;
+    lib_cfg_t         cfg;
+    lib_agent_t      *agent    = NULL;
+    lib_agent_ops_t   aops;
+    lib_loop_ops_t    loop_ops;
+    lib_cfg_err_t     crc      = LIB_CFG_OK;
+    lib_loop_err_t    lrc      = LIB_LOOP_OK;
+    const char       *cfg_path = NULL;
+    const char       *target   = NULL;
+    int               opt      = 0;
+    int               cfg_init = 0;
+    int               rc       = 1;
+
     memset(&ctx, 0, sizeof(ctx));
     memset(&cfg, 0, sizeof(cfg));
     memset(&aops, 0, sizeof(aops));
@@ -877,13 +835,29 @@ int main(int argc, char **argv)
 
     lib_err_set_log_sink(pentest_err_sink, NULL);
 
-    if (pentest_parse_cli(argc, argv, &cli) != 0) {
-        pentest_print_usage(argv[0]);
-        return 1;
+    opterr = 0;
+    while ((opt = getopt_long(argc, argv, "c:h", long_opts, NULL)) != -1) {
+        switch (opt) {
+        case 'c':
+            if (optarg == NULL || optarg[0] == '\0') {
+                (void)fprintf(stderr, "error: option '-c' requires a non-empty path\n");
+                pentest_print_usage(argv[0]);
+                return 1;
+            }
+            cfg_path = optarg;
+            break;
+        case 'h':
+            pentest_print_usage(argv[0]);
+            return 0;
+        default:
+            (void)fprintf(stderr, "error: invalid or unknown option\n");
+            pentest_print_usage(argv[0]);
+            return 1;
+        }
     }
-    if (cli.show_help) {
-        pentest_print_usage(argv[0]);
-        return 0;
+
+    if (optind < argc && argv[optind] != NULL && argv[optind][0] != '\0') {
+        target = argv[optind];
     }
 
     crc = lib_cfg_init_defaults(&cfg);
@@ -893,20 +867,19 @@ int main(int argc, char **argv)
     }
     cfg_init = 1;
 
-    if (cli.cfg_path != NULL) {
-        crc = lib_cfg_load_file(cli.cfg_path, &cfg);
+    if (cfg_path != NULL) {
+        crc = lib_cfg_load_file(cfg_path, &cfg);
         if (lib_unlikely(crc != LIB_CFG_OK)) {
             (void)fprintf(stderr, "error: failed to load config '%s' (%d)\n",
-                          cli.cfg_path, (int)crc);
+                          cfg_path, (int)crc);
             goto cleanup;
         }
     }
 
-    target = (cli.target != NULL && cli.target[0] != '\0')
-                 ? cli.target
-                 : cfg.exec.allowed_scope;
-    if (target == NULL || target[0] == '\0') {
-        target = "127.0.0.1";
+    if (target == NULL) {
+        target = (cfg.exec.allowed_scope != NULL && cfg.exec.allowed_scope[0] != '\0')
+                     ? cfg.exec.allowed_scope
+                     : "127.0.0.1";
     }
 
     ctx.agent_name    = cfg.agent.name;
