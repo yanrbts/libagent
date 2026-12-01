@@ -63,10 +63,12 @@ static int exec_pclose_eintr(FILE *fp)
     if (fp == NULL) {
         return -1;
     }
+
     do {
         errno  = 0;
         status = pclose(fp);
     } while (status < 0 && errno == EINTR);
+
     return status;
 }
 
@@ -85,11 +87,18 @@ static char *exec_shell_quote_single(const char *raw)
     if (raw == NULL) {
         return NULL;
     }
+
     in_len = strlen(raw);
     if (in_len == 0u || in_len > EXEC_MAX_CMD_LEN) {
         return NULL;
     }
 
+    /**
+     * Count the number of single quotes in the input string to determine the
+     * required output buffer size. Each single quote is replaced with the
+     * sequence '\'' which is 4 characters long. The output buffer must also
+     * include space for the NUL terminator.
+     */
     for (i = 0u; i < in_len; i++) {
         size_t add = (raw[i] == '\'') ? 4u : 1u;
         if (out_cap > SIZE_MAX - add) {
@@ -116,83 +125,184 @@ static char *exec_shell_quote_single(const char *raw)
 }
 
 /**
- * Append a single-quoted argument to a growable command buffer.
+ * Ensure `buf` has capacity for at least `needed` bytes (including NUL terminator),
+ * optionally clamped to `max_cap` (0 means unbounded up to SIZE_MAX).
+ *
+ * @param[in,out] buf      Heap buffer pointer to grow if needed.
+ * @param[in,out] cap      Current allocated capacity in bytes.
+ * @param[in]     needed   Minimum total bytes required including NUL.
+ * @param[in]     max_cap  Optional upper bound on allocated capacity (0 for none).
+ * @return                 0 on success, -1 on invalid args, overflow, or OOM.
+ */
+static int exec_buf_reserve(char **buf, size_t *cap, size_t needed, size_t max_cap)
+{
+    size_t next_cap = 0u;
+    size_t limit    = 0u;
+    char  *grown    = NULL;
+
+    if (buf == NULL || *buf == NULL || cap == NULL) {
+        return -1;
+    }
+
+    limit = (max_cap > 0u) ? max_cap : SIZE_MAX;
+    if (needed > limit) {
+        return -1;
+    }
+
+    if (needed <= *cap) {
+        return 0;
+    }
+
+    /* Double capacity geometrically to avoid O(n^2) reallocations on many args */
+    next_cap = (*cap > 0u) ? *cap : 256u;
+    while (next_cap < needed) {
+        if (next_cap > SIZE_MAX / 2u) {
+            next_cap = needed;
+            break;
+        }
+        next_cap *= 2u;
+    }
+
+    if (next_cap > limit) {
+        next_cap = limit;
+    }
+
+    grown = (char *)realloc(*buf, next_cap);
+    if (lib_unlikely(grown == NULL)) {
+        return -1;
+    }
+    *buf = grown;
+    *cap = next_cap;
+
+    return 0;
+}
+
+/**
+ * Append a raw string with an optional separator (such as " " or " && ") to `buf`.
+ *
+ * @param[in,out] buf  Heap command buffer.
+ * @param[in,out] len  Current byte length excluding NUL.
+ * @param[in,out] cap  Current allocated capacity in bytes.
+ * @param[in]     sep  Optional separator inserted before `str` when `buf` is non-empty.
+ * @param[in]     str  Raw string to append (NULL or empty is a safe no-op).
+ * @return             0 on success, -1 on length cap exceed, overflow, or OOM.
+ */
+static int exec_append_raw(char **buf, size_t *len, size_t *cap,
+                           const char *sep, const char *str)
+{
+    size_t slen   = 0u;
+    size_t plen   = 0u;
+    size_t needed = 0u;
+
+    if (str == NULL || str[0] == '\0') {
+        return 0;
+    }
+    if (buf == NULL || *buf == NULL || len == NULL || cap == NULL) {
+        return -1;
+    }
+
+    slen = strlen(str);
+    plen = (*len > 0u && sep != NULL) ? strlen(sep) : 0u;
+
+    /* Guard against unbounded command strings and size_t arithmetic overflow */
+    if (slen > EXEC_MAX_CMD_LEN ||
+        plen > SIZE_MAX - *len - 1u ||
+        slen > SIZE_MAX - (*len + plen + 1u)) {
+        return -1;
+    }
+
+    needed = *len + plen + slen + 1u;
+    if (exec_buf_reserve(buf, cap, needed, 0u) != 0) {
+        return -1;
+    }
+
+    if (plen > 0u) {
+        memcpy(*buf + *len, sep, plen);
+        *len += plen;
+    }
+    memcpy(*buf + *len, str, slen + 1u);
+    *len += slen;
+    return 0;
+}
+
+/**
+ * Append a single-quoted shell argument to `buf`, separating tokens with a space.
+ *
+ * @param[in,out] buf  Heap command buffer.
+ * @param[in,out] len  Current byte length excluding NUL.
+ * @param[in,out] cap  Current allocated capacity in bytes.
+ * @param[in]     arg  Non-empty argument string to quote and append.
+ * @return             0 on success, -1 on invalid input, overflow, or OOM.
  */
 static int exec_append_quoted_arg(char **buf, size_t *len, size_t *cap, const char *arg)
 {
-    char  *q    = NULL;
-    size_t qlen = 0u;
-    size_t need = 0u;
+    char  *quoted = NULL;
+    size_t qlen   = 0u;
+    size_t sep_sz = 0u;
+    size_t needed = 0u;
 
     if (buf == NULL || *buf == NULL || len == NULL || cap == NULL ||
         arg == NULL || arg[0] == '\0') {
         return -1;
     }
 
-    q = exec_shell_quote_single(arg);
-    if (q == NULL) {
+    quoted = exec_shell_quote_single(arg);
+    if (quoted == NULL) {
         return -1;
     }
-    qlen = strlen(q);
 
-    /* space + '\'' + q + '\'' + '\0' */
-    if (qlen > SIZE_MAX - *len - 5u) {
-        free(q);
+    qlen   = strlen(quoted);
+    sep_sz = (*len > 0u) ? 1u : 0u;
+
+    /* Layout: [optional ' '] + '\'' + quoted + '\'' + '\0' */
+    if (qlen > SIZE_MAX - *len - sep_sz - 3u) {
+        free(quoted);
         return -1;
     }
-    need = *len + qlen + 5u;
-
-    if (need > *cap) {
-        size_t next_cap = (*cap > 0u) ? *cap : 256u;
-        char  *grown    = NULL;
-
-        while (next_cap < need) {
-            if (next_cap > SIZE_MAX / 2u) {
-                next_cap = need;
-                break;
-            }
-            next_cap *= 2u;
-        }
-        grown = (char *)realloc(*buf, next_cap);
-        if (lib_unlikely(grown == NULL)) {
-            free(q);
-            return -1;
-        }
-        *buf = grown;
-        *cap = next_cap;
+    needed = *len + sep_sz + qlen + 3u;
+    if (exec_buf_reserve(buf, cap, needed, 0u) != 0) {
+        free(quoted);
+        return -1;
     }
 
-    if (*len > 0u) {
+    if (sep_sz > 0u) {
         (*buf)[(*len)++] = ' ';
     }
     (*buf)[(*len)++] = '\'';
-    memcpy(*buf + *len, q, qlen);
+    memcpy(*buf + *len, quoted, qlen);
     *len += qlen;
     (*buf)[(*len)++] = '\'';
     (*buf)[*len]     = '\0';
 
-    free(q);
+    free(quoted);
     return 0;
 }
 
 /**
- * Build the inner command string from structured argv (plus optional target) or raw cmd.
+ * Build the inner shell command string from structured `argv` (with optional `target`
+ * and trailing `cmd`) or fall back to `cmd` (with optional `target`).
+ *
+ * @param[in] req  Execution request containing `argv`, `cmd`, and/or `target`.
+ * @return         Heap-allocated command string, or NULL on invalid input or OOM.
  */
 static char *exec_resolve_inner_cmd(const lib_exec_req_t *req)
 {
-    int oom = 0;
+    size_t      cap        = 256u;
+    size_t      len        = 0u;
+    char       *buf        = NULL;
+    size_t      i          = 0u;
+    const char *target     = NULL;
+    int         has_target = 0;
 
     if (req == NULL) {
         return NULL;
     }
 
-    if (req->argv != NULL && req->argv[0] != NULL && req->argv[0][0] != '\0') {
-        size_t cap          = 256u;
-        size_t len          = 0u;
-        size_t i            = 0u;
-        int    has_target   = 0;
-        char  *buf          = (char *)malloc(cap);
+    target = (req->target != NULL && req->target[0] != '\0') ? req->target : NULL;
 
+    /* Primary path: build a quoted command from structured argv */
+    if (req->argv != NULL && req->argv[0] != NULL && req->argv[0][0] != '\0') {
+        buf = (char *)malloc(cap);
         if (lib_unlikely(buf == NULL)) {
             return NULL;
         }
@@ -203,8 +313,7 @@ static char *exec_resolve_inner_cmd(const lib_exec_req_t *req)
                 free(buf);
                 return NULL;
             }
-            if (req->target != NULL && req->target[0] != '\0' &&
-                strcmp(req->argv[i], req->target) == 0) {
+            if (target != NULL && strcmp(req->argv[i], target) == 0) {
                 has_target = 1;
             }
             if (exec_append_quoted_arg(&buf, &len, &cap, req->argv[i]) != 0) {
@@ -213,76 +322,48 @@ static char *exec_resolve_inner_cmd(const lib_exec_req_t *req)
             }
         }
 
-        if (req->target != NULL && req->target[0] != '\0' && !has_target) {
-            if (exec_append_quoted_arg(&buf, &len, &cap, req->target) != 0) {
-                free(buf);
-                return NULL;
-            }
+        /* Append explicit target when caller did not already include it in argv */
+        if (target != NULL && !has_target &&
+            exec_append_quoted_arg(&buf, &len, &cap, target) != 0) {
+            free(buf);
+            return NULL;
         }
 
-        if (req->cmd != NULL && req->cmd[0] != '\0') {
-            size_t cmd_len = strlen(req->cmd);
-            size_t need    = 0u;
-            if (cmd_len > EXEC_MAX_CMD_LEN || cmd_len > SIZE_MAX - len - 5u) {
-                free(buf);
-                return NULL;
-            }
-            need = len + cmd_len + 5u;
-            if (need > cap) {
-                char *tmp = (char *)realloc(buf, need);
-                if (lib_unlikely(tmp == NULL)) {
-                    free(buf);
-                    return NULL;
-                }
-                buf = tmp;
-                cap = need;
-            }
-            memcpy(buf + len, " && ", 4u);
-            len += 4u;
-            memcpy(buf + len, req->cmd, cmd_len + 1u);
-            len += cmd_len;
+        /* Chain optional raw cmd after argv execution */
+        if (exec_append_raw(&buf, &len, &cap, " && ", req->cmd) != 0) {
+            free(buf);
+            return NULL;
         }
-
         return buf;
     }
 
+    /* Fallback path: use raw cmd directly, appending target if supplied */
     if (req->cmd != NULL && req->cmd[0] != '\0') {
         size_t clen = strlen(req->cmd);
-        char  *dup  = NULL;
-
         if (clen > EXEC_MAX_CMD_LEN) {
             return NULL;
         }
-        if (req->target != NULL && req->target[0] != '\0') {
-            size_t tlen = strlen(req->target);
-            size_t need = 0u;
-            char  *joined = NULL;
 
-            if (tlen > EXEC_MAX_CMD_LEN || clen > SIZE_MAX - tlen - 4u) {
-                return NULL;
-            }
-            need = clen + tlen + 4u;
-            joined = (char *)malloc(need);
-            if (lib_unlikely(joined == NULL)) {
-                return NULL;
-            }
-            (void)snprintf(joined, need, "%s %s", req->cmd, req->target);
-            return joined;
-        }
-
-        dup = lib_strdup_ex(req->cmd, &oom);
-        if (lib_unlikely(oom || dup == NULL)) {
-            free(dup);
+        cap = clen + 1u;
+        buf = (char *)malloc(cap);
+        if (lib_unlikely(buf == NULL)) {
             return NULL;
         }
-        return dup;
+        memcpy(buf, req->cmd, clen + 1u);
+        len = clen;
+
+        if (exec_append_raw(&buf, &len, &cap, " ", target) != 0) {
+            free(buf);
+            return NULL;
+        }
+        return buf;
     }
 
     return NULL;
 }
 
 /**
- * Check whether a byte is part of a target/host/IP/CIDR/URL token.
+ * Return non-zero if `c` can belong to a target token (IP, CIDR, host, or URL).
  */
 static int exec_is_token_char(unsigned char c)
 {
@@ -292,7 +373,20 @@ static int exec_is_token_char(unsigned char c)
 }
 
 /**
- * Match a single non-empty scope token against a candidate string under mode.
+ * Check whether the span `[start, start + len)` inside `str` has valid token
+ * boundaries on both sides so substrings inside larger tokens do not match.
+ */
+static int exec_has_token_boundary(const char *str, const char *start, size_t len)
+{
+    int  left_ok  = (start == str) || !exec_is_token_char((unsigned char)start[-1]);
+    char after    = start[len];
+    int  right_ok = (after == '\0') || !exec_is_token_char((unsigned char)after);
+
+    return left_ok && right_ok;
+}
+
+/**
+ * Match a single non-empty scope token against `candidate` under `mode`.
  */
 static int exec_match_single_scope_item(const char            *candidate,
                                         const char            *scope_item,
@@ -307,30 +401,34 @@ static int exec_match_single_scope_item(const char            *candidate,
     }
 
     item_len = strlen(scope_item);
+
+    /* Prefix mode only checks the beginning of candidate */
     if (mode == LIB_EXEC_SCOPE_PREFIX) {
         if (strncmp(candidate, scope_item, item_len) != 0) {
             return 0;
         }
-        return (candidate[item_len] == '\0' ||
-                !exec_is_token_char((unsigned char)candidate[item_len])) ? 1 : 0;
+        return exec_has_token_boundary(candidate, candidate, item_len);
     }
 
+    if (mode != LIB_EXEC_SCOPE_CONTAINS) {
+        return 0;
+    }
+
+    /* Contains mode scans for any boundary-aligned occurrence in candidate */
     p = candidate;
     while ((p = strstr(p, scope_item)) != NULL) {
-        int  left_ok  = (p == candidate) || !exec_is_token_char((unsigned char)p[-1]);
-        char after    = p[item_len];
-        int  right_ok = (after == '\0') || !exec_is_token_char((unsigned char)after);
-
-        if (left_ok && right_ok) {
+        if (exec_has_token_boundary(candidate, p, item_len)) {
             return 1;
         }
         p += item_len;
     }
+
     return 0;
 }
 
 /**
- * Check whether candidate matches at least one item in allowed_scope under mode.
+ * Return non-zero if `candidate` matches at least one delimited token in
+ * `allowed_scope` under `mode`.
  */
 static int exec_candidate_in_scope(const char            *candidate,
                                    const char            *allowed_scope,
@@ -340,7 +438,7 @@ static int exec_candidate_in_scope(const char            *candidate,
     char  *saveptr = NULL;
     char  *tok     = NULL;
     int    oom     = 0;
-    int    ok      = 0;
+    int    matched = 0;
 
     if (candidate == NULL || candidate[0] == '\0' ||
         allowed_scope == NULL || allowed_scope[0] == '\0') {
@@ -353,42 +451,56 @@ static int exec_candidate_in_scope(const char            *candidate,
         return 0;
     }
 
+    /* Split multi-target scope strings by common delimiters */
     tok = strtok_r(copy, ",; \t\r\n", &saveptr);
     while (tok != NULL) {
         if (exec_match_single_scope_item(candidate, tok, mode)) {
-            ok = 1;
+            matched = 1;
             break;
         }
         tok = strtok_r(NULL, ",; \t\r\n", &saveptr);
     }
 
     free(copy);
-    return ok;
+    return matched;
 }
 
 /**
- * Validate structured target first when provided; otherwise validate resolved command.
+ * Validate `req` (or `resolved_cmd` when no explicit `target` is given) against
+ * `ctx->allowed_scope` using `eff_mode`.
  */
 static int exec_scope_check(const lib_exec_ctx_t *ctx,
                             const lib_exec_req_t *req,
                             const char           *resolved_cmd,
                             lib_exec_scope_mode_t eff_mode)
 {
-    if (eff_mode == LIB_EXEC_SCOPE_NONE) {
+    const char *target = NULL;
+
+    switch (eff_mode) {
+    case LIB_EXEC_SCOPE_NONE:
         return 1;
-    }
-    if (ctx == NULL || ctx->allowed_scope == NULL || ctx->allowed_scope[0] == '\0') {
-        return 0;
-    }
-    if (eff_mode != LIB_EXEC_SCOPE_CONTAINS && eff_mode != LIB_EXEC_SCOPE_PREFIX) {
+    case LIB_EXEC_SCOPE_CONTAINS:
+    case LIB_EXEC_SCOPE_PREFIX:
+        break;
+    default:
+        /* Reject unrecognized or out-of-range enum values */
         return 0;
     }
 
-    if (req != NULL && req->target != NULL && req->target[0] != '\0') {
-        if (!exec_candidate_in_scope(req->target, ctx->allowed_scope, eff_mode)) {
+    /* Fail closed when scope enforcement is active but no allowed_scope is configured */
+    if (ctx == NULL || ctx->allowed_scope == NULL || ctx->allowed_scope[0] == '\0') {
+        return 0;
+    }
+
+    target = (req != NULL && req->target != NULL && req->target[0] != '\0')
+                 ? req->target
+                 : NULL;
+
+    if (target != NULL) {
+        if (!exec_candidate_in_scope(target, ctx->allowed_scope, eff_mode)) {
             return 0;
         }
-        /* If a raw cmd was also supplied alongside target, ensure it stays within scope */
+        /* Guard against extra out-of-scope targets embedded in an accompanying cmd */
         if (req->cmd != NULL && req->cmd[0] != '\0') {
             return exec_candidate_in_scope(req->cmd, ctx->allowed_scope, LIB_EXEC_SCOPE_CONTAINS);
         }
@@ -409,15 +521,25 @@ static void exec_drain_pipe(FILE *fp)
     if (fp == NULL) {
         return;
     }
+
     for (;;) {
+        /**
+         * Read chunks from the pipe until EOF or error. We ignore the actual data read
+         * since we are just draining the pipe to prevent the child process from blocking.
+         * If fread returns 0, we check for errors. If the error is EINTR, 
+         * we clear the error and continue reading. Otherwise, we break the loop.
+         */
         n = fread(sink, 1u, sizeof(sink), fp);
+
         if (n > 0u) {
             continue;
         }
+
         if (ferror(fp) && errno == EINTR) {
             clearerr(fp);
             continue;
         }
+
         break;
     }
 }
@@ -494,11 +616,13 @@ lib_exec_err_t lib_exec_set_scope(lib_exec_ctx_t       *ctx,
     if (lib_unlikely(ctx == NULL)) {
         return LIB_EXEC_ERR_ARG;
     }
+
     if (lib_unlikely(mode != LIB_EXEC_SCOPE_NONE &&
                      mode != LIB_EXEC_SCOPE_CONTAINS &&
                      mode != LIB_EXEC_SCOPE_PREFIX)) {
         return LIB_EXEC_ERR_ARG;
     }
+
     if (allowed_scope != NULL && allowed_scope[0] != '\0') {
         copy = lib_strdup_ex(allowed_scope, &oom);
         if (lib_unlikely(oom || copy == NULL)) {
@@ -509,6 +633,7 @@ lib_exec_err_t lib_exec_set_scope(lib_exec_ctx_t       *ctx,
     free(ctx->allowed_scope);
     ctx->allowed_scope = copy;
     ctx->scope_mode    = mode;
+
     return LIB_EXEC_OK;
 }
 
@@ -522,25 +647,184 @@ void lib_exec_res_reset(lib_exec_res_t *res)
     res->exit_code = -1;
 }
 
+
+/**
+ * Build the host-side shell command string that executes `inner_cmd` inside
+ * `container_id` under a host `timeout` deadline.
+ *
+ * @param[in] container_id  Target Docker container name or ID.
+ * @param[in] inner_cmd     Command string to run inside `/bin/sh -c`.
+ * @param[in] timeout_s     Positive timeout in seconds for outer `timeout` command.
+ * @return                  Heap-allocated host command string, or NULL on error/OOM.
+ */
+static char *exec_build_docker_cmd(const char *container_id,
+                                   const char *inner_cmd,
+                                   int         timeout_s)
+{
+    char  *quoted_cmd = NULL;
+    char  *quoted_ctr = NULL;
+    char  *docker_cmd = NULL;
+    size_t cmd_q_len  = 0u;
+    size_t ctr_q_len  = 0u;
+    size_t need_sz    = 0u;
+
+    if (container_id == NULL || container_id[0] == '\0' ||
+        inner_cmd == NULL || inner_cmd[0] == '\0' || timeout_s <= 0) {
+        return NULL;
+    }
+
+    quoted_cmd = exec_shell_quote_single(inner_cmd);
+    quoted_ctr = exec_shell_quote_single(container_id);
+    if (lib_unlikely(quoted_cmd == NULL || quoted_ctr == NULL)) {
+        free(quoted_cmd);
+        free(quoted_ctr);
+        lib_err_emit_msg(LIB_ERR_DOM_TOOL, LIB_ERR_NOMEM,
+                         "failed to shell-quote sandbox command");
+        return NULL;
+    }
+
+    cmd_q_len = strlen(quoted_cmd);
+    ctr_q_len = strlen(quoted_ctr);
+    /* Reserve space for "timeout -k 5 %d docker exec '' /bin/sh -c '' 2>&1" + NUL */
+    if (lib_unlikely(cmd_q_len > SIZE_MAX - ctr_q_len - 128u)) {
+        free(quoted_cmd);
+        free(quoted_ctr);
+        return NULL;
+    }
+
+    need_sz = cmd_q_len + ctr_q_len + 128u;
+    docker_cmd = (char *)malloc(need_sz);
+    if (lib_unlikely(docker_cmd == NULL)) {
+        free(quoted_cmd);
+        free(quoted_ctr);
+        lib_err_emit_msg(LIB_ERR_DOM_TOOL, LIB_ERR_NOMEM,
+                         "failed to allocate docker exec command buffer");
+        return NULL;
+    }
+
+    (void)snprintf(docker_cmd, need_sz,
+                   "timeout -k 5 %d docker exec '%s' /bin/sh -c '%s' 2>&1",
+                   timeout_s,
+                   quoted_ctr,
+                   quoted_cmd);
+    free(quoted_cmd);
+    free(quoted_ctr);
+    return docker_cmd;
+}
+
+/**
+ * Read up to `max_bytes` from `fp` into a dynamically grown NUL-terminated buffer.
+ * Drains remaining stream data when `max_bytes` is reached and sets `*out_truncated`.
+ *
+ * @param[in]  fp             Open pipe stream to read from.
+ * @param[in]  max_bytes      Maximum captured output bytes (excluding NUL).
+ * @param[out] out_len        Captured byte count excluding NUL.
+ * @param[out] out_truncated  Set to 1 if output hit `max_bytes` or buffer growth failed.
+ * @return                    Heap-allocated NUL-terminated output buffer, or NULL on OOM.
+ */
+static char *exec_read_bounded_output(FILE   *fp,
+                                      size_t  max_bytes,
+                                      size_t *out_len,
+                                      int    *out_truncated)
+{
+    size_t max_buf_cap = 0u;
+    size_t init_cap    = 0u;
+    size_t cap         = 0u;
+    size_t used        = 0u;
+    char  *buf         = NULL;
+    int    truncated   = 0;
+
+    if (fp == NULL || out_len == NULL || out_truncated == NULL) {
+        return NULL;
+    }
+
+    *out_len       = 0u;
+    *out_truncated = 0;
+
+    max_buf_cap = (max_bytes < SIZE_MAX) ? (max_bytes + 1u) : SIZE_MAX;
+    init_cap    = (max_buf_cap < EXEC_READ_CHUNK_B * 2u)
+                     ? max_buf_cap
+                     : (EXEC_READ_CHUNK_B * 2u);
+    if (init_cap == 0u) {
+        init_cap = 1u;
+    }
+
+    buf = (char *)malloc(init_cap);
+    if (lib_unlikely(buf == NULL)) {
+        return NULL;
+    }
+    buf[0] = '\0';
+    cap    = init_cap;
+
+    while (!feof(fp)) {
+        char   chunk[EXEC_READ_CHUNK_B];
+        size_t n = fread(chunk, 1u, sizeof(chunk), fp);
+
+        /**
+         * Handle read errors and EOF. If we hit EOF, we break the loop. 
+         * If we hit an error that is EINTR, we clear the error and continue reading. 
+         * Any other error will also break the loop.
+         */
+        if (n == 0u) {
+            if (ferror(fp) && errno == EINTR) {
+                clearerr(fp);
+                continue;
+            }
+            break;
+        }
+
+        if (used >= max_bytes) {
+            truncated = 1;
+            exec_drain_pipe(fp);
+            break;
+        }
+
+        if (used + n > max_bytes) {
+            n = max_bytes - used;
+            truncated = 1;
+        }
+
+        if (n > SIZE_MAX - used - 1u ||
+            exec_buf_reserve(&buf, &cap, used + n + 1u, max_buf_cap) != 0) {
+            /* Keep whatever valid bytes were already captured before hitting limit/OOM */
+            truncated = 1;
+            exec_drain_pipe(fp);
+            break;
+        }
+
+        memcpy(buf + used, chunk, n);
+        used += n;
+        buf[used] = '\0';
+
+        if (truncated) {
+            exec_drain_pipe(fp);
+            break;
+        }
+    }
+
+    *out_len       = used;
+    *out_truncated = truncated;
+    return buf;
+}
+
+/**
+ * Execute a structured or shell command inside the sandbox via popen with timeout
+ * and output size bounds.
+ */
 lib_exec_err_t lib_exec_run(lib_exec_ctx_t       *ctx,
                             const lib_exec_req_t *req,
                             lib_exec_res_t       *out_res)
 {
-    lib_exec_scope_mode_t  eff_mode   = LIB_EXEC_SCOPE_NONE;
-    char                  *inner_cmd  = NULL;
-    char                  *quoted_cmd = NULL;
-    char                  *quoted_ctr = NULL;
-    char                  *docker_cmd = NULL;
-    char                  *buf        = NULL;
-    size_t                 cap        = 0u;
-    size_t                 used       = 0u;
-    size_t                 max_bytes  = 0u;
-    size_t                 cmd_q_len  = 0u;
-    size_t                 ctr_q_len  = 0u;
-    size_t                 need_sz    = 0u;
-    int                    timeout_s  = 0;
-    FILE                  *fp         = NULL;
-    int                    raw_status = -1;
+    lib_exec_scope_mode_t eff_mode   = LIB_EXEC_SCOPE_NONE;
+    char                 *inner_cmd  = NULL;
+    char                 *docker_cmd = NULL;
+    char                 *buf        = NULL;
+    size_t                used       = 0u;
+    size_t                max_bytes  = 0u;
+    int                   timeout_s  = 0;
+    int                   truncated  = 0;
+    int                   raw_status = -1;
+    FILE                 *fp         = NULL;
 
     if (lib_unlikely(ctx == NULL || req == NULL || out_res == NULL)) {
         lib_err_emit_msg(LIB_ERR_DOM_TOOL, LIB_ERR_INVALID_ARG,
@@ -586,123 +870,35 @@ lib_exec_err_t lib_exec_run(lib_exec_ctx_t       *ctx,
         max_bytes = ctx->hard_max_out;
     }
 
-    quoted_cmd = exec_shell_quote_single(inner_cmd);
-    quoted_ctr = exec_shell_quote_single(ctx->container_id);
+    docker_cmd = exec_build_docker_cmd(ctx->container_id, inner_cmd, timeout_s);
     free(inner_cmd);
     inner_cmd = NULL;
-
-    if (lib_unlikely(quoted_cmd == NULL || quoted_ctr == NULL)) {
-        free(quoted_cmd);
-        free(quoted_ctr);
-        lib_err_emit_msg(LIB_ERR_DOM_TOOL, LIB_ERR_NOMEM,
-                         "failed to shell-quote sandbox command");
-        return LIB_EXEC_ERR_MEM;
-    }
-
-    cmd_q_len = strlen(quoted_cmd);
-    ctr_q_len = strlen(quoted_ctr);
-    if (lib_unlikely(cmd_q_len > SIZE_MAX - ctr_q_len - 128u)) {
-        free(quoted_cmd);
-        free(quoted_ctr);
-        return LIB_EXEC_ERR_MEM;
-    }
-    need_sz = cmd_q_len + ctr_q_len + 128u;
-    docker_cmd = (char *)malloc(need_sz);
     if (lib_unlikely(docker_cmd == NULL)) {
-        free(quoted_cmd);
-        free(quoted_ctr);
-        lib_err_emit_msg(LIB_ERR_DOM_TOOL, LIB_ERR_NOMEM,
-                         "failed to allocate docker exec command buffer");
         return LIB_EXEC_ERR_MEM;
     }
-
-    (void)snprintf(docker_cmd, need_sz,
-                   "timeout -k 5 %d docker exec '%s' /bin/sh -c '%s' 2>&1",
-                   timeout_s,
-                   quoted_ctr,
-                   quoted_cmd);
-    free(quoted_cmd);
-    free(quoted_ctr);
-
-    cap = (max_bytes < EXEC_READ_CHUNK_B * 2u) ? (max_bytes + 1u) : (EXEC_READ_CHUNK_B * 2u);
-    buf = (char *)malloc(cap);
-    if (lib_unlikely(buf == NULL)) {
-        free(docker_cmd);
-        lib_err_emit_msg(LIB_ERR_DOM_TOOL, LIB_ERR_NOMEM,
-                         "failed to allocate output buffer");
-        return LIB_EXEC_ERR_MEM;
-    }
-    buf[0] = '\0';
 
     fp = popen(docker_cmd, "r");
     free(docker_cmd);
+    docker_cmd = NULL;
     if (lib_unlikely(fp == NULL)) {
-        free(buf);
         lib_err_emit_msg(LIB_ERR_DOM_TOOL, LIB_ERR_IO,
                          "popen failed while invoking docker exec");
         return LIB_EXEC_ERR_SPAWN;
     }
 
-    while (!feof(fp)) {
-        char   chunk[EXEC_READ_CHUNK_B];
-        size_t n = fread(chunk, 1u, sizeof(chunk), fp);
+    buf = exec_read_bounded_output(fp, max_bytes, &used, &truncated);
+    raw_status = exec_pclose_eintr(fp);
+    fp = NULL;
 
-        if (n == 0u) {
-            if (ferror(fp) && errno == EINTR) {
-                clearerr(fp);
-                continue;
-            }
-            break;
-        }
-
-        if (used >= max_bytes) {
-            out_res->truncated = 1;
-            exec_drain_pipe(fp);
-            break;
-        }
-
-        if (used + n > max_bytes) {
-            n = max_bytes - used;
-            out_res->truncated = 1;
-        }
-
-        if (used + n + 1u > cap) {
-            size_t new_cap = cap * 2u;
-            char  *grown   = NULL;
-
-            while (new_cap < used + n + 1u) {
-                if (new_cap > SIZE_MAX / 2u) {
-                    new_cap = max_bytes + 1u;
-                    break;
-                }
-                new_cap *= 2u;
-            }
-            if (new_cap > max_bytes + 1u) {
-                new_cap = max_bytes + 1u;
-            }
-            grown = (char *)realloc(buf, new_cap);
-            if (lib_unlikely(grown == NULL)) {
-                out_res->truncated = 1;
-                exec_drain_pipe(fp);
-                break;
-            }
-            buf = grown;
-            cap = new_cap;
-        }
-
-        memcpy(buf + used, chunk, n);
-        used += n;
-        buf[used] = '\0';
-
-        if (out_res->truncated) {
-            exec_drain_pipe(fp);
-            break;
-        }
+    if (lib_unlikely(buf == NULL)) {
+        lib_err_emit_msg(LIB_ERR_DOM_TOOL, LIB_ERR_NOMEM,
+                         "failed to allocate output buffer");
+        return LIB_EXEC_ERR_MEM;
     }
 
-    raw_status = exec_pclose_eintr(fp);
     out_res->output     = buf;
     out_res->output_len = used;
+    out_res->truncated  = truncated;
     out_res->exit_code  = exec_decode_wait_status(raw_status);
     out_res->timed_out  = (out_res->exit_code == 124) ? 1 : 0;
     return LIB_EXEC_OK;
@@ -721,13 +917,23 @@ static void exec_free_argv(char **argv)
     free(argv);
 }
 
+/**
+ * Parse an optional `"argv"` JSON array from `root` into a heap-allocated
+ * NULL-terminated string array.
+ *
+ * @param[in]  root     Parsed cJSON root object.
+ * @param[out] out_err  0 when `"argv"` is absent/null, -1 on invalid JSON type/value,
+ *                      -2 on memory allocation failure.
+ * @return              Heap-allocated NULL-terminated `char **` on success, or NULL.
+ */
 static char **exec_parse_argv_json(const cJSON *root, int *out_err)
 {
-    const cJSON *jargv = NULL;
-    size_t       n     = 0u;
-    size_t       cnt   = 0u;
-    size_t       i     = 0u;
-    char       **arr   = NULL;
+    const cJSON *jargv    = NULL;
+    size_t       n        = 0u;
+    size_t       cnt      = 0u;
+    size_t       i        = 0u;
+    int          err_code = 0;
+    char       **arr      = NULL;
 
     if (out_err != NULL) {
         *out_err = 0;
@@ -735,10 +941,13 @@ static char **exec_parse_argv_json(const cJSON *root, int *out_err)
     if (!cJSON_IsObject(root)) {
         return NULL;
     }
+
     jargv = cJSON_GetObjectItemCaseSensitive(root, "argv");
     if (jargv == NULL || cJSON_IsNull(jargv)) {
         return NULL;
     }
+
+    /* Reject non-array values (such as string, object, number, or bool) */
     if (!cJSON_IsArray(jargv)) {
         if (out_err != NULL) {
             *out_err = -1;
@@ -766,25 +975,30 @@ static char **exec_parse_argv_json(const cJSON *root, int *out_err)
         const cJSON *item = cJSON_GetArrayItem(jargv, (int)i);
         int          oom  = 0;
 
+        /* Every element in argv must be a non-empty string */
         if (!cJSON_IsString(item) || item->valuestring == NULL || item->valuestring[0] == '\0') {
-            exec_free_argv(arr);
-            if (out_err != NULL) {
-                *out_err = -1;
-            }
-            return NULL;
+            err_code = -1;
+            break;
         }
+
         arr[cnt] = lib_strdup_ex(item->valuestring, &oom);
         if (lib_unlikely(oom || arr[cnt] == NULL)) {
             free(arr[cnt]);
             arr[cnt] = NULL;
-            exec_free_argv(arr);
-            if (out_err != NULL) {
-                *out_err = -2;
-            }
-            return NULL;
+            err_code = -2;
+            break;
         }
         cnt++;
     }
+
+    if (err_code != 0) {
+        exec_free_argv(arr);
+        if (out_err != NULL) {
+            *out_err = err_code;
+        }
+        return NULL;
+    }
+
     arr[cnt] = NULL;
     return arr;
 }
@@ -797,15 +1011,30 @@ static char *exec_build_json_payload(cJSON *obj, const char *fallback, int *out_
     if (out_oom != NULL) {
         *out_oom = 0;
     }
+    /**
+     * If the cJSON object is not NULL, attempt 
+     * to print it as an unformatted JSON string.
+     * After printing, delete the cJSON object to free its memory.
+     */
     if (obj != NULL) {
         raw = cJSON_PrintUnformatted(obj);
         cJSON_Delete(obj);
     }
+    /**
+     * If cJSON_PrintUnformatted succeeded, duplicate 
+     * the raw string to ensure it is heap-allocated.
+     * Free the raw string after duplication to avoid memory leaks.
+     */
     if (raw != NULL) {
         dup = lib_strdup_ex(raw, out_oom);
         free(raw);
         return dup;
     }
+
+    /**
+     * If the object is NULL or cJSON_PrintUnformatted failed, 
+     * return a fallback JSON string.
+     */
     return lib_strdup_ex(fallback != NULL ? fallback : "{}", out_oom);
 }
 
@@ -834,6 +1063,7 @@ lib_tool_err_t lib_exec_tool_sandbox_exec(const lib_tool_call_t *call,
     if (exec_ctx == NULL && call != NULL) {
         exec_ctx = (lib_exec_ctx_t *)call->user_ctx;
     }
+
     if (lib_unlikely(call == NULL || out_res == NULL || exec_ctx == NULL)) {
         lib_err_emit_msg(LIB_ERR_DOM_TOOL, LIB_ERR_INVALID_ARG,
                          "sandbox_exec received NULL call, out_res, or exec_ctx");
