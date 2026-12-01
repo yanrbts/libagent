@@ -16,6 +16,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <sys/types.h>
+#include <unistd.h>
 
 #define EXEC_DEF_TIMEOUT_S   90
 #define EXEC_DEF_MAX_OUT_B   16384u
@@ -1186,4 +1188,51 @@ lib_tool_err_t lib_exec_tool_sandbox_exec(const lib_tool_call_t *call,
     out_res->content  = payload;
     out_res->is_error = (cmd_exit_code == 0) ? 0 : 1;
     return LIB_TOOL_OK;
+}
+
+int lib_exec_argv(char *const argv[])
+{
+    if (argv == NULL || argv[0] == NULL || argv[0][0] == '\0') {
+        fprintf(stderr, "lib_exec_argv: invalid argv\n");
+        return -1;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "lib_exec_argv: fork failed: %s\n", strerror(errno));
+        return -1;
+    }
+
+    if (pid == 0) {
+        execvp(argv[0], argv);
+        fprintf(stderr, "lib_exec_argv: execvp(%s) failed: %s\n",
+                argv[0], strerror(errno));
+        _exit(127);
+    }
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            fprintf(stderr, "lib_exec_argv: waitpid failed: %s\n", strerror(errno));
+            return -1;
+        }
+    }
+
+    if (WIFEXITED(status)) {
+        int code = WEXITSTATUS(status);
+        if (code == 0) {
+            return 0;
+        }
+        fprintf(stderr, "lib_exec_argv: '%s' exited with status %d\n", argv[0], code);
+        return -1;
+    }
+
+    if (WIFSIGNALED(status)) {
+        fprintf(stderr, "lib_exec_argv: '%s' terminated by signal %d\n",
+                argv[0], WTERMSIG(status));
+        return -1;
+    }
+
+    fprintf(stderr, "lib_exec_argv: unexpected child termination state\n");
+    return -1;
 }

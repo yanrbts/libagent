@@ -121,7 +121,7 @@ const char *lib_err_severity_str(lib_err_severity_t sev)
     case LIB_ERR_SEV_WARN:  return "WARN";
     case LIB_ERR_SEV_ERROR: return "ERROR";
     case LIB_ERR_SEV_FATAL: return "FATAL";
-    default:                return "ERROR";
+    default:                return "INFO";
     }
 }
 
@@ -216,7 +216,10 @@ void lib_err_vemit(lib_err_domain_t domain,
 
     if (tls_log_fn != NULL && tls_in_sink == 0) {
         tls_in_sink = 1;
+
+        tls_err.severity = lib_err_infer_severity(code, rec.retryable);
         tls_log_fn(&tls_err, tls_log_ud);
+        
         tls_in_sink = 0;
     }
 }

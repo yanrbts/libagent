@@ -11,6 +11,7 @@
 #include "lib_tool.h"
 
 #include <stddef.h>
+#include <stdbool.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -134,6 +135,15 @@ LIBAGENT_API void lib_exec_res_reset(lib_exec_res_t *res);
 LIBAGENT_API lib_tool_err_t lib_exec_tool_sandbox_exec(const lib_tool_call_t *call,
                                                        void                  *tool_ctx,
                                                        lib_tool_res_t        *out_res);
+                                            
+/**
+ * Execute a command directly via execvp without a shell.
+ * Streams child stdout/stderr directly to the console.
+ *
+ * @param[in] argv  NULL-terminated argument vector (argv[0] is command name/path).
+ * @return          0 on exit status 0, or -1 on invalid input, spawn failure, or non-zero exit.
+ */
+LIBAGENT_API int lib_exec_argv(char *const argv[]);
 
 #ifdef __cplusplus
 }

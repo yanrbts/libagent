@@ -833,6 +833,24 @@ int main(int argc, char **argv)
     memset(&aops, 0, sizeof(aops));
     memset(&loop_ops, 0, sizeof(loop_ops));
 
+    char *const build_argv[] = {
+        "docker", "build",
+        "-f", "./Dockerfile",
+        "-t", "kali-slim:latest",
+        ".",
+        NULL
+    };
+    rc = lib_exec_argv(build_argv);
+
+    char *const run_argv[] = {
+        "docker", "run", "-d",
+        "--name", "kali-sandbox",
+        "kali-slim:latest",
+        "sleep", "infinity",
+        NULL
+    };
+    rc = lib_exec_argv(run_argv);
+
     lib_err_set_log_sink(pentest_err_sink, NULL);
 
     opterr = 0;
