@@ -27,6 +27,7 @@ typedef struct lib_loop_qnode {
 typedef struct lib_loop_slot {
     uint32_t          slot_id;                 /* Zero-based slot index assigned on attach */
     int               priority;                /* Scheduling weight; higher runs first */
+    uint32_t          wait_steps;              /* Ticks elapsed since last selected */
     lib_agent_t      *agent;                   /* Managed agent instance (borrowed pointer) */
     lib_loop_qnode_t *inbox_head;              /* Oldest queued message in agent inbox */
     lib_loop_qnode_t *inbox_tail;              /* Newest queued message in agent inbox */
@@ -53,9 +54,11 @@ struct lib_loop {
 static void lib_loop_payload_free(void *payload, size_t len, void (*free_fn)(void *))
 {
     (void)len;
+
     if (payload == NULL) {
         return;
     }
+
     if (free_fn != NULL) {
         free_fn(payload);
     } else {
@@ -82,12 +85,14 @@ static void lib_loop_slot_clear_inbox(lib_loop_slot_t *slot)
     if (slot == NULL) {
         return;
     }
+
     cur = slot->inbox_head;
     while (cur != NULL) {
         next = cur->next;
         lib_loop_qnode_free(cur);
         cur = next;
     }
+
     slot->inbox_head = NULL;
     slot->inbox_tail = NULL;
     slot->inbox_len  = 0u;
@@ -100,6 +105,7 @@ static int lib_loop_find_slot_by_name(const lib_loop_t *loop, const char *name, 
     if (loop == NULL || name == NULL || name[0] == '\0' || out_idx == NULL) {
         return -1;
     }
+
     for (i = 0u; i < loop->slot_count; i++) {
         const char *aname = lib_agent_name(loop->slots[i].agent);
         if (aname != NULL && strcmp(aname, name) == 0) {
@@ -107,6 +113,7 @@ static int lib_loop_find_slot_by_name(const lib_loop_t *loop, const char *name, 
             return 0;
         }
     }
+
     return -1;
 }
 
@@ -238,6 +245,7 @@ static int lib_loop_pick_next_slot(lib_loop_t *loop, size_t *out_idx)
     int    best_prio    = 0;
     int    best_has_msg = 0;
     size_t best_idx     = 0u;
+    const uint32_t aging_step = 4u; /* Aging step for wait_steps */
 
     if (loop == NULL || loop->slot_count == 0u || out_idx == NULL) {
         return 0;
@@ -248,16 +256,19 @@ static int lib_loop_pick_next_slot(lib_loop_t *loop, size_t *out_idx)
         const lib_loop_slot_t *s       = &loop->slots[idx];
         lib_agent_state_t      st      = lib_agent_state(s->agent);
         int                    has_msg = (s->inbox_len > 0u) ? 1 : 0;
+        int                    eff_prio;
 
         /* Skip agents already in terminal states; they can no longer advance */
         if (st == LIB_AGENT_ST_DONE || st == LIB_AGENT_ST_ABORTED) {
             continue;
         }
 
-        if (lib_loop_slot_is_better(found, s->priority, has_msg,
+        eff_prio = s->priority + (int)(s->wait_steps / aging_step);
+
+        if (lib_loop_slot_is_better(found, eff_prio, has_msg,
                                     best_prio, best_has_msg)) {
             found        = 1;
-            best_prio    = s->priority;
+            best_prio    = eff_prio;
             best_has_msg = has_msg;
             best_idx     = idx;
         }
@@ -267,10 +278,49 @@ static int lib_loop_pick_next_slot(lib_loop_t *loop, size_t *out_idx)
         return 0;
     }
 
+    /* Update aging counters for active slots: reset the selected slot and
+     * increment wait_steps for peers to prevent starvation (clamped at UINT32_MAX). */
+    for (i = 0u; i < loop->slot_count; i++) {
+        lib_loop_slot_t  *s  = &loop->slots[i];
+        lib_agent_state_t st = lib_agent_state(s->agent);
+
+        if (st == LIB_AGENT_ST_DONE || st == LIB_AGENT_ST_ABORTED) {
+            continue;
+        }
+
+        if (i == best_idx) {
+            s->wait_steps = 0u;
+        } else if (s->wait_steps < UINT32_MAX) {
+            s->wait_steps++;
+        }
+    }
+
     *out_idx = best_idx;
     /* Advance round-robin cursor past the chosen slot to avoid starving peers */
     loop->rr_cursor = (best_idx + 1u) % loop->slot_count;
     return 1;
+}
+
+/**
+ * Return non-zero if the loop has at least one attached agent that is not in a
+ * terminal state (DONE or ABORTED) and is therefore eligible to run.
+ */
+static int lib_loop_has_runnable_slot(const lib_loop_t *loop)
+{
+    size_t i = 0u;
+
+    if (loop == NULL || loop->slot_count == 0u) {
+        return 0;
+    }
+
+    for (i = 0u; i < loop->slot_count; i++) {
+        lib_agent_state_t st = lib_agent_state(loop->slots[i].agent);
+
+        if (st != LIB_AGENT_ST_DONE && st != LIB_AGENT_ST_ABORTED) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 const char *lib_loop_strerror(lib_loop_err_t err)
@@ -352,9 +402,11 @@ void lib_loop_free(lib_loop_t *loop)
     if (lib_unlikely(loop == NULL)) {
         return;
     }
+
     for (i = 0u; i < loop->slot_count; i++) {
         lib_loop_slot_clear_inbox(&loop->slots[i]);
     }
+
     free(loop->name);
     free(loop);
 }
@@ -372,6 +424,7 @@ lib_loop_err_t lib_loop_reset(lib_loop_t *loop)
 
     for (i = 0u; i < loop->slot_count; i++) {
         lib_loop_slot_clear_inbox(&loop->slots[i]);
+
         arc = lib_agent_reset(loop->slots[i].agent);
         if (lib_unlikely(arc != LIB_AGENT_OK)) {
             lib_err_emit_msg(LIB_ERR_DOM_LOOP, LIB_ERR_STATE,
@@ -586,6 +639,7 @@ lib_loop_err_t lib_loop_pop(lib_loop_t     *loop,
     out_msg->len     = node->len;
     out_msg->free_fn = node->free_fn;
     free(node);
+
     return LIB_LOOP_OK;
 }
 
@@ -594,13 +648,14 @@ void lib_loop_msg_cleanup(lib_loop_msg_t *msg)
     if (lib_unlikely(msg == NULL)) {
         return;
     }
+
     free(msg->from);
     free(msg->to);
     lib_loop_payload_free(msg->payload, msg->len, msg->free_fn);
     memset(msg, 0, sizeof(*msg));
 }
 
-lib_loop_err_t lib_loop_tick(lib_loop_t           *loop,
+lib_loop_err_t lib_loop_tick(lib_loop_t         *loop,
                            lib_loop_tick_info_t *out_info)
 {
     size_t                sel_idx = 0u;
@@ -673,19 +728,29 @@ lib_loop_err_t lib_loop_tick(lib_loop_t           *loop,
     tinfo.total_steps = loop->total_steps;
 
     if (lib_unlikely(arc != LIB_AGENT_OK)) {
+        /**
+         * If the agent step failed and the loop is configured to stop on error,
+         * broadcast a cancel signal to all agents, transition the loop to the
+         * ABORTED state, and return an error code. The caller can inspect the
+         * last error code using lib_err_last_code() to determine the specific
+         * reason for the failure.
+         */
         if (loop->stop_on_err) {
             lib_loop_broadcast_cancel(loop);
+
             loop->state = LIB_LOOP_ST_ABORTED;
             tinfo.state = loop->state;
             if (out_info != NULL) {
                 *out_info = tinfo;
             }
-            if (lib_err_last()->code == LIB_ERR_OK) {
+
+            if (lib_err_last_code() == LIB_ERR_OK) {
                 lib_err_emit_msg(LIB_ERR_DOM_LOOP, LIB_ERR_PROTOCOL,
                                  "agent '%s' failed with %s",
                                  tinfo.agent_name ? tinfo.agent_name : "?",
                                  lib_agent_strerror(arc));
             }
+
             return LIB_LOOP_ERR_AGENT;
         }
     }
@@ -707,7 +772,7 @@ lib_loop_err_t lib_loop_tick(lib_loop_t           *loop,
     }
 
     /* If every slot reached a terminal state, transition loop to DONE */
-    if (!lib_loop_pick_next_slot(loop, &sel_idx)) {
+    if (!lib_loop_has_runnable_slot(loop)) {
         loop->state = LIB_LOOP_ST_DONE;
     } else {
         loop->state = LIB_LOOP_ST_IDLE;
@@ -720,7 +785,7 @@ lib_loop_err_t lib_loop_tick(lib_loop_t           *loop,
     return LIB_LOOP_OK;
 }
 
-lib_loop_err_t lib_loop_run(lib_loop_t           *loop,
+lib_loop_err_t lib_loop_run(lib_loop_t         *loop,
                           lib_loop_tick_info_t *out_info)
 {
     lib_loop_err_t       rc = LIB_LOOP_OK;
@@ -741,14 +806,24 @@ lib_loop_err_t lib_loop_run(lib_loop_t           *loop,
 
     memset(&last_info, 0, sizeof(last_info));
 
+    /**
+     * Run the loop until all agents reach a terminal state (DONE or ABORTED),
+     * or until an error occurs, or until the loop is externally cancelled.
+     */
     while (loop->state == LIB_LOOP_ST_IDLE || loop->state == LIB_LOOP_ST_RUNNING) {
         rc = lib_loop_tick(loop, &last_info);
+
         if (lib_unlikely(rc != LIB_LOOP_OK)) {
             if (out_info != NULL) {
                 *out_info = last_info;
             }
             return rc;
         }
+        /**
+         * If the loop state is DONE, it means that all agents have reached a terminal state,
+         * and the loop has completed its execution. We can break out of the loop and return
+         * the last tick information to the caller.
+         */
         if (loop->state == LIB_LOOP_ST_DONE) {
             break;
         }

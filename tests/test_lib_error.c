@@ -32,7 +32,7 @@ static void capture_log_sink(const lib_err_t *err, void *userdata)
 
     /* Emitting inside the sink must be guarded against recursion. */
     lib_err_emit(LIB_ERR_DOM_AGENT, LIB_ERR_INTERNAL, 0, 0, "reentrant error");
-    if (lib_err_last()->code != err->code || strcmp(lib_err_last()->msg, err->msg) != 0) {
+    if (lib_err_last_code() != err->code || strcmp(lib_err_last()->msg, err->msg) != 0) {
         cap->saw_reentrant_block = 0;
     } else {
         cap->saw_reentrant_block = 1;

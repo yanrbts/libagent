@@ -92,6 +92,11 @@ LIBAGENT_API void lib_err_set_log_sink(lib_err_log_fn fn, void *userdata);
 LIBAGENT_API const lib_err_t *lib_err_last(void);
 
 /**
+ * Retrieve the most recent error code recorded on the calling thread.
+ */
+LIBAGENT_API lib_err_code_t lib_err_last_code(void);
+
+/**
  * Reset the calling thread's stored error record to a clean OK state.
  */
 LIBAGENT_API void lib_err_clear(void);

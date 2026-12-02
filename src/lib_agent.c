@@ -226,7 +226,7 @@ lib_agent_err_t lib_agent_step(lib_agent_t           *ag,
     rc = ag->ops.on_llm(ag->user_ctx, ag->name, cur_step, &kind);
     if (lib_unlikely(rc != LIB_AGENT_OK)) {
         ag->state = LIB_AGENT_ST_ABORTED;
-        if (lib_err_last()->code == LIB_ERR_OK) {
+        if (lib_err_last_code() == LIB_ERR_OK) {
             lib_err_emit_msg(LIB_ERR_DOM_AGENT, LIB_ERR_PROTOCOL,
                              "agent '%s' on_llm failed at step %zu",
                              ag->name, cur_step);
@@ -261,7 +261,7 @@ lib_agent_err_t lib_agent_step(lib_agent_t           *ag,
     rc = ag->ops.on_tools(ag->user_ctx, ag->name, cur_step, &calls, &errors);
     if (lib_unlikely(rc != LIB_AGENT_OK)) {
         ag->state = LIB_AGENT_ST_ABORTED;
-        if (lib_err_last()->code == LIB_ERR_OK) {
+        if (lib_err_last_code() == LIB_ERR_OK) {
             lib_err_emit_msg(LIB_ERR_DOM_AGENT, LIB_ERR_TOOL_EXEC,
                              "agent '%s' on_tools failed at step %zu",
                              ag->name, cur_step);

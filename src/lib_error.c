@@ -80,6 +80,11 @@ const lib_err_t *lib_err_last(void)
     return &tls_err;
 }
 
+lib_err_code_t lib_err_last_code(void)
+{
+    return tls_err.code;
+}
+
 void lib_err_clear(void)
 {
     memset(&tls_err, 0, sizeof(tls_err));
