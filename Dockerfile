@@ -12,6 +12,7 @@ RUN apt-get update \
         iproute2 \
         iputils-ping \
         jq \
+        sqlmap \
         netcat-openbsd \
         nmap \
         python3 \

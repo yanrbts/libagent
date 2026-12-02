@@ -27,41 +27,46 @@ static LIB_ERR_TLS int            tls_in_sink = 0;
  * @param[in]  dst_sz    Size of @p dst in bytes.
  * @param[in]  body      Pre-formatted caller message body (may be empty).
  * @param[in]  sys_errno Non-zero POSIX errno value to describe.
+ * @return Number of bytes written into @p dst (excluding NUL), or 0 on invalid arguments.
  */
-static void err_format_errno_suffix(char *dst,
-                                    size_t dst_sz,
-                                    const char *body,
-                                    int sys_errno)
+static void err_errno_suffix(char *dst, size_t dst_sz, int sys_errno)
 {
-    char sys_buf[96];
-    const char *sys_txt;
+    const int   saved_errno = errno;
+    char        sys_buf[256] = {0};
+    const char *sys_txt = NULL;
 
     if (dst == NULL || dst_sz == 0u) {
         return;
     }
+    dst[0] = '\0';
 
-    sys_buf[0] = '\0';
-    sys_txt = NULL;
-
-#if defined(_GNU_SOURCE) && !defined(__APPLE__)
-    sys_txt = strerror_r(sys_errno, sys_buf, sizeof(sys_buf));
+    if (sys_errno > 0) {
+#if defined(__GLIBC__) && defined(_GNU_SOURCE)
+        sys_txt = strerror_r(sys_errno, sys_buf, sizeof(sys_buf));
 #else
-    if (strerror_r(sys_errno, sys_buf, sizeof(sys_buf)) == 0) {
-        sys_txt = sys_buf;
-    }
+        int sret = strerror_r(sys_errno, sys_buf, sizeof(sys_buf));
+        if (sret == ERANGE) {
+            char big_buf[1024] = {0};
+            sret = strerror_r(sys_errno, big_buf, sizeof(big_buf));
+            if (sret == 0) {
+                size_t n = strnlen(big_buf, sizeof(sys_buf) - 1u);
+                memcpy(sys_buf, big_buf, n);
+                sys_buf[n] = '\0';
+                sys_txt = sys_buf;
+            }
+        } else if (sret == 0) {
+            sys_txt = sys_buf;
+        }
 #endif
+    }
 
     if (sys_txt != NULL && sys_txt[0] != '\0') {
-        if (body != NULL && body[0] != '\0') {
-            (void)snprintf(dst, dst_sz, "%s: %s (errno=%d)", body, sys_txt, sys_errno);
-        } else {
-            (void)snprintf(dst, dst_sz, "%s (errno=%d)", sys_txt, sys_errno);
-        }
-    } else if (body != NULL && body[0] != '\0') {
-        (void)snprintf(dst, dst_sz, "%s (errno=%d)", body, sys_errno);
+        (void)snprintf(dst, dst_sz, "%s (errno=%d)", sys_txt, sys_errno);
     } else {
         (void)snprintf(dst, dst_sz, "errno=%d", sys_errno);
     }
+
+    errno = saved_errno;
 }
 
 void lib_err_set_log_sink(lib_err_log_fn fn, void *userdata)
@@ -80,7 +85,7 @@ void lib_err_clear(void)
     memset(&tls_err, 0, sizeof(tls_err));
     tls_err.code = LIB_ERR_OK;
     tls_err.domain = LIB_ERR_DOM_NONE;
-    tls_err.severity = LIB_ERR_SEV_WARN;
+    tls_err.severity = LIB_ERR_SEV_INFO;
 }
 
 const char *lib_err_code_str(lib_err_code_t code)
@@ -118,10 +123,11 @@ const char *lib_err_domain_str(lib_err_domain_t domain)
 const char *lib_err_severity_str(lib_err_severity_t sev)
 {
     switch (sev) {
-    case LIB_ERR_SEV_WARN:  return "WARN";
-    case LIB_ERR_SEV_ERROR: return "ERROR";
-    case LIB_ERR_SEV_FATAL: return "FATAL";
-    default:                return "INFO";
+    case LIB_ERR_SEV_INFO:  return "\033[32m✔ INFO\033[0m";
+    case LIB_ERR_SEV_WARN:  return "\033[33m⚠ WARN\033[0m";
+    case LIB_ERR_SEV_ERROR: return "\033[31m✖ ERROR\033[0m";
+    case LIB_ERR_SEV_FATAL: return "\033[1;31m☠ FATAL\033[0m";
+    default:                return "\033[33m⚠ UNKNOWN\033[0m";
     }
 }
 
@@ -170,13 +176,27 @@ int lib_err_infer_retryable(lib_err_code_t code, int sys_errno, int status_code)
 
 lib_err_severity_t lib_err_infer_severity(lib_err_code_t code, int retryable)
 {
-    if (code == LIB_ERR_NOMEM) {
+    switch (code) {
+    case LIB_ERR_OK:
+        return LIB_ERR_SEV_INFO;
+    case LIB_ERR_NOMEM:
         return LIB_ERR_SEV_FATAL;
+    /* Transient or recoverable conditions: warn when retryable, otherwise error. */
+    case LIB_ERR_TIMEOUT:
+    case LIB_ERR_IO:
+    case LIB_ERR_TOOL_EXEC:
+        return (retryable != 0) ? LIB_ERR_SEV_WARN : LIB_ERR_SEV_ERROR;
+    /* Caller, lookup, protocol, state, or internal failures: usually actionable errors,
+     * unless explicitly marked retryable as a transient warning. */
+    case LIB_ERR_INVALID_ARG:
+    case LIB_ERR_NOT_FOUND:
+    case LIB_ERR_PROTOCOL:
+    case LIB_ERR_STATE:
+    case LIB_ERR_INTERNAL:
+        return (retryable != 0) ? LIB_ERR_SEV_WARN : LIB_ERR_SEV_ERROR;
+    default:
+        return (retryable != 0) ? LIB_ERR_SEV_WARN : LIB_ERR_SEV_ERROR;
     }
-    if (retryable != 0) {
-        return LIB_ERR_SEV_WARN;
-    }
-    return LIB_ERR_SEV_ERROR;
 }
 
 void lib_err_vemit(lib_err_domain_t domain,
@@ -186,40 +206,43 @@ void lib_err_vemit(lib_err_domain_t domain,
                    const char *fmt,
                    va_list ap)
 {
-    lib_err_t rec;
-    char body[LIB_ERR_MSG_MAX];
-    va_list ap_copy;
+    lib_err_t   rec;
+    va_list     ap_copy;
 
-    /* Assemble the full record on stack first so tls_err never exposes a half-built state. */
+    /* Assemble the full record on stack first
+     * so tls_err never exposes a half-built state. */
     memset(&rec, 0, sizeof(rec));
-    rec.code = code;
-    rec.domain = domain;
-    rec.sys_errno = sys_errno;
+    rec.code        = code;
+    rec.domain      = domain;
+    rec.sys_errno   = sys_errno;
     rec.status_code = status_code;
-    rec.retryable = lib_err_infer_retryable(code, sys_errno, status_code);
-    rec.severity = lib_err_infer_severity(code, rec.retryable);
+    rec.retryable   = lib_err_infer_retryable(code, sys_errno, status_code);
+    rec.severity    = lib_err_infer_severity(code, rec.retryable);
 
-    body[0] = '\0';
     if (fmt != NULL) {
         va_copy(ap_copy, ap);
-        (void)vsnprintf(body, sizeof(body), fmt, ap_copy);
+        (void)vsnprintf(rec.msg, sizeof(rec.msg), fmt, ap_copy);
         va_end(ap_copy);
     }
 
     if (sys_errno != 0) {
-        err_format_errno_suffix(rec.msg, sizeof(rec.msg), body, sys_errno);
-    } else if (body[0] != '\0') {
-        (void)snprintf(rec.msg, sizeof(rec.msg), "%s", body);
+        char suffix[LIB_ERR_MSG_MAX];
+        size_t len = strnlen(rec.msg, sizeof(rec.msg) - 1u);
+
+        err_errno_suffix(suffix, sizeof(suffix), sys_errno);
+        if (len > 0u && len < sizeof(rec.msg) - 1u) {
+            size_t rem = sizeof(rec.msg) - 1u - len;
+            (void)snprintf(rec.msg + len, rem + 1u, ": %s", suffix);
+        } else if (len == 0u) {
+            (void)snprintf(rec.msg, sizeof(rec.msg), "%s", suffix);
+        }
     }
 
     tls_err = rec;
 
     if (tls_log_fn != NULL && tls_in_sink == 0) {
         tls_in_sink = 1;
-
-        tls_err.severity = lib_err_infer_severity(code, rec.retryable);
         tls_log_fn(&tls_err, tls_log_ud);
-        
         tls_in_sink = 0;
     }
 }

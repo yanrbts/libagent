@@ -7,6 +7,7 @@
 #ifndef __LIB_ERROR_H__
 #define __LIB_ERROR_H__
 
+#include "lib_export.h"
 #include <stdarg.h>
 #include <stddef.h>
 
@@ -47,7 +48,8 @@ typedef enum lib_err_domain {
 
 /** Diagnostic severity level derived from error semantics and retryability. */
 typedef enum lib_err_severity {
-    LIB_ERR_SEV_WARN = 0,   /**< Transient or recoverable condition (typically retryable). */
+    LIB_ERR_SEV_INFO = 0,   /**< Informational or normal status event (default zero value). */
+    LIB_ERR_SEV_WARN,       /**< Transient or recoverable condition (typically retryable). */
     LIB_ERR_SEV_ERROR,      /**< Actionable runtime failure for the current operation. */
     LIB_ERR_SEV_FATAL       /**< Severe condition such as exhaustion of memory. */
 } lib_err_severity_t;
@@ -77,7 +79,7 @@ typedef void (*lib_err_log_fn)(const lib_err_t *err, void *userdata);
  * @param[in] fn       Log sink callback function, or NULL to disable sink dispatch.
  * @param[in] userdata Opaque pointer forwarded to @p fn on each error emission.
  */
-void lib_err_set_log_sink(lib_err_log_fn fn, void *userdata);
+LIBAGENT_API void lib_err_set_log_sink(lib_err_log_fn fn, void *userdata);
 
 /**
  * Retrieve a pointer to the most recent error recorded on the calling thread.
@@ -87,12 +89,12 @@ void lib_err_set_log_sink(lib_err_log_fn fn, void *userdata);
  *
  * @return Pointer to the thread-local lib_err_t record (never NULL).
  */
-const lib_err_t *lib_err_last(void);
+LIBAGENT_API const lib_err_t *lib_err_last(void);
 
 /**
  * Reset the calling thread's stored error record to a clean OK state.
  */
-void lib_err_clear(void);
+LIBAGENT_API void lib_err_clear(void);
 
 /**
  * Convert a semantic error code into a static uppercase diagnostic label.
@@ -100,7 +102,7 @@ void lib_err_clear(void);
  * @param[in] code Semantic error code to format.
  * @return Non-NULL static string label.
  */
-const char *lib_err_code_str(lib_err_code_t code);
+LIBAGENT_API const char *lib_err_code_str(lib_err_code_t code);
 
 /**
  * Convert a subsystem domain into a static uppercase diagnostic label.
@@ -108,7 +110,7 @@ const char *lib_err_code_str(lib_err_code_t code);
  * @param[in] domain Error domain to format.
  * @return Non-NULL static string label.
  */
-const char *lib_err_domain_str(lib_err_domain_t domain);
+LIBAGENT_API const char *lib_err_domain_str(lib_err_domain_t domain);
 
 /**
  * Convert a severity level into a static uppercase diagnostic label.
@@ -116,7 +118,7 @@ const char *lib_err_domain_str(lib_err_domain_t domain);
  * @param[in] sev Severity level to format.
  * @return Non-NULL static string label.
  */
-const char *lib_err_severity_str(lib_err_severity_t sev);
+LIBAGENT_API const char *lib_err_severity_str(lib_err_severity_t sev);
 
 /**
  * Map a POSIX errno value to a unified semantic lib_err_code_t value.
@@ -124,7 +126,7 @@ const char *lib_err_severity_str(lib_err_severity_t sev);
  * @param[in] sys_errno POSIX errno value to classify.
  * @return Corresponding semantic error code.
  */
-lib_err_code_t lib_err_code_from_errno(int sys_errno);
+LIBAGENT_API lib_err_code_t lib_err_code_from_errno(int sys_errno);
 
 /**
  * Infer whether an operation may succeed if retried.
@@ -134,7 +136,7 @@ lib_err_code_t lib_err_code_from_errno(int sys_errno);
  * @param[in] status_code Associated protocol or HTTP status code, or 0 if none.
  * @return Non-zero if retryable, or 0 if non-retryable.
  */
-int lib_err_infer_retryable(lib_err_code_t code, int sys_errno, int status_code);
+LIBAGENT_API int lib_err_infer_retryable(lib_err_code_t code, int sys_errno, int status_code);
 
 /**
  * Infer diagnostic severity from semantic error code and retryability.
@@ -143,7 +145,7 @@ int lib_err_infer_retryable(lib_err_code_t code, int sys_errno, int status_code)
  * @param[in] retryable Non-zero if the error is considered retryable.
  * @return Inferred lib_err_severity_t value.
  */
-lib_err_severity_t lib_err_infer_severity(lib_err_code_t code, int retryable);
+LIBAGENT_API lib_err_severity_t lib_err_infer_severity(lib_err_code_t code, int retryable);
 
 /**
  * Build a structured error record, update thread-local state, and dispatch to the log sink.
@@ -156,11 +158,11 @@ lib_err_severity_t lib_err_infer_severity(lib_err_code_t code, int retryable);
  * @param[in] fmt         printf-style format string for the error message, or NULL.
  * @param[in] ...         Arguments referenced by @p fmt.
  */
-void lib_err_emit(lib_err_domain_t domain,
-                  lib_err_code_t code,
-                  int sys_errno,
-                  int status_code,
-                  const char *fmt, ...);
+LIBAGENT_API void lib_err_emit(lib_err_domain_t domain,
+                                lib_err_code_t code,
+                                int sys_errno,
+                                int status_code,
+                                const char *fmt, ...);
 
 /**
  * Emit a system-originated error by classifying @p sys_errno automatically.
@@ -171,10 +173,10 @@ void lib_err_emit(lib_err_domain_t domain,
  * @param[in] fmt         printf-style format string for additional context, or NULL.
  * @param[in] ...         Arguments referenced by @p fmt.
  */
-void lib_err_emit_sys(lib_err_domain_t domain,
-                      int sys_errno,
-                      int status_code,
-                      const char *fmt, ...);
+LIBAGENT_API void lib_err_emit_sys(lib_err_domain_t domain,
+                                    int sys_errno,
+                                    int status_code,
+                                    const char *fmt, ...);
 
 /**
  * va_list variant of error emission used by wrapper helpers.
@@ -187,12 +189,12 @@ void lib_err_emit_sys(lib_err_domain_t domain,
  * @param[in] fmt         printf-style format string for the error message, or NULL.
  * @param[in] ap          Initialized variadic argument list matching @p fmt.
  */
-void lib_err_vemit(lib_err_domain_t domain,
-                   lib_err_code_t code,
-                   int sys_errno,
-                   int status_code,
-                   const char *fmt,
-                   va_list ap);
+LIBAGENT_API void lib_err_vemit(lib_err_domain_t domain,
+                                lib_err_code_t code,
+                                int sys_errno,
+                                int status_code,
+                                const char *fmt,
+                                va_list ap);
 
 /**
  * Emit a non-system, non-status structured error with fixed zero errno and status_code.
@@ -202,9 +204,9 @@ void lib_err_vemit(lib_err_domain_t domain,
  * @param[in] fmt    printf-style format string for the error message, or NULL.
  * @param[in] ...    Arguments referenced by @p fmt.
  */
-void lib_err_emit_msg(lib_err_domain_t domain,
-                      lib_err_code_t code,
-                      const char *fmt, ...);
+LIBAGENT_API void lib_err_emit_msg(lib_err_domain_t domain,
+                                    lib_err_code_t code,
+                                    const char *fmt, ...);
 
 #ifdef __cplusplus
 }

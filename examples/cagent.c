@@ -833,26 +833,6 @@ int main(int argc, char **argv)
     memset(&aops, 0, sizeof(aops));
     memset(&loop_ops, 0, sizeof(loop_ops));
 
-    char *const build_argv[] = {
-        "docker", "build",
-        "-f", "./Dockerfile",
-        "-t", "kali-slim:latest",
-        ".",
-        NULL
-    };
-    rc = lib_exec_argv(build_argv);
-
-    char *const run_argv[] = {
-        "docker", "run", "-d",
-        "--name", "kali-sandbox",
-        "kali-slim:latest",
-        "sleep", "infinity",
-        NULL
-    };
-    rc = lib_exec_argv(run_argv);
-
-    lib_err_set_log_sink(pentest_err_sink, NULL);
-
     opterr = 0;
     while ((opt = getopt_long(argc, argv, "c:h", long_opts, NULL)) != -1) {
         switch (opt) {
@@ -877,6 +857,26 @@ int main(int argc, char **argv)
     if (optind < argc && argv[optind] != NULL && argv[optind][0] != '\0') {
         target = argv[optind];
     }
+
+    lib_err_set_log_sink(pentest_err_sink, NULL);
+
+    char *const build_argv[] = {
+        "docker", "build",
+        "-f", "./Dockerfile",
+        "-t", "kali-slim:latest",
+        ".",
+        NULL
+    };
+    rc = lib_exec_argv(build_argv);
+
+    char *const run_argv[] = {
+        "docker", "run", "-d",
+        "--name", "kali-sandbox",
+        "kali-slim:latest",
+        "sleep", "infinity",
+        NULL
+    };
+    rc = lib_exec_argv(run_argv);
 
     crc = lib_cfg_init_defaults(&cfg);
     if (lib_unlikely(crc != LIB_CFG_OK)) {

@@ -6,6 +6,7 @@
 
 #include "lib_exec.h"
 #include "lib_error.h"
+#include "log.h"
 #include "util.h"
 #include "cJSON.h"
 
@@ -1193,46 +1194,71 @@ lib_tool_err_t lib_exec_tool_sandbox_exec(const lib_tool_call_t *call,
 int lib_exec_argv(char *const argv[])
 {
     if (argv == NULL || argv[0] == NULL || argv[0][0] == '\0') {
-        fprintf(stderr, "lib_exec_argv: invalid argv\n");
+        log_error("lib_exec_argv: invalid argv");
         return -1;
     }
 
+    /**
+     * Flush all open output streams to ensure that any buffered data is written
+     * before forking a new process. This prevents duplicate output in the child
+     * process and ensures that the parent process's output is up-to-date.
+     */
+    fflush(NULL);
+
     pid_t pid = fork();
     if (pid < 0) {
-        fprintf(stderr, "lib_exec_argv: fork failed: %s\n", strerror(errno));
+        log_error("lib_exec_argv: fork failed: %s", strerror(errno));
         return -1;
     }
 
     if (pid == 0) {
         execvp(argv[0], argv);
-        fprintf(stderr, "lib_exec_argv: execvp(%s) failed: %s\n",
-                argv[0], strerror(errno));
+        log_error("lib_exec_argv: execvp(%s) failed: %s", argv[0], strerror(errno));
         _exit(127);
     }
 
+    
+    /**
+     * Wait for the child process to terminate. If waitpid returns an error, check if it was
+     * due to an interrupt (EINTR). If so, continue waiting. 
+     * If the error is not EINTR, log the error and return -1 to indicate failure.
+     */
     int status = 0;
     while (waitpid(pid, &status, 0) < 0) {
         if (errno != EINTR) {
-            fprintf(stderr, "lib_exec_argv: waitpid failed: %s\n", strerror(errno));
+            log_error("lib_exec_argv: waitpid failed: %s", strerror(errno));
+            /* Best-effort reap if child is already stopped/exited; 
+             * do not block if still running. */
+            (void)waitpid(pid, NULL, WNOHANG);
             return -1;
         }
     }
 
+    /**
+     * Check the termination status of the child process. 
+     * If it exited normally, retrieve the exit code.
+     * If the exit code is 0, return success. Otherwise, 
+     * log an error and return failure. If the child was 
+     * terminated by a signal, log the signal number and return failure.
+     */
     if (WIFEXITED(status)) {
         int code = WEXITSTATUS(status);
         if (code == 0) {
             return 0;
         }
-        fprintf(stderr, "lib_exec_argv: '%s' exited with status %d\n", argv[0], code);
+        log_error("lib_exec_argv: '%s' exited with status %d", argv[0], code);
         return -1;
     }
 
+    /**
+     * If the child process was terminated by a signal, 
+     * log the signal number and return failure.
+     */
     if (WIFSIGNALED(status)) {
-        fprintf(stderr, "lib_exec_argv: '%s' terminated by signal %d\n",
-                argv[0], WTERMSIG(status));
+        log_error("lib_exec_argv: '%s' terminated by signal %d", argv[0], WTERMSIG(status));
         return -1;
     }
 
-    fprintf(stderr, "lib_exec_argv: unexpected child termination state\n");
+    log_error("lib_exec_argv: unexpected child termination state");
     return -1;
 }
