@@ -25,10 +25,10 @@ struct lib_agent {
     void             *user_ctx;  /* Caller context forwarded to callbacks */
 };
 
-static void lib_agent_fill_info(const lib_agent_t     *ag,
-                                size_t                 calls,
-                                size_t                 errors,
-                                lib_agent_step_info_t *out_info)
+static inline void lib_agent_fill_info(const lib_agent_t     *ag,
+                                        size_t                 calls,
+                                        size_t                 errors,
+                                        lib_agent_step_info_t *out_info)
 {
     if (out_info == NULL) {
         return;
@@ -79,8 +79,10 @@ const char *lib_agent_state_str(lib_agent_state_t state)
 lib_agent_t *lib_agent_new(const lib_agent_cfg_t *cfg,
                            const lib_agent_ops_t *ops)
 {
-    lib_agent_t *ag  = NULL;
-    int          oom = 0;
+    lib_agent_t *ag       = NULL;
+    const char  *name_src = "agent";
+    const char  *err_msg  = NULL;
+    int          oom      = 0;
 
     if (lib_unlikely(ops == NULL || ops->on_llm == NULL || ops->on_tools == NULL)) {
         lib_err_emit_msg(LIB_ERR_DOM_AGENT, LIB_ERR_INVALID_ARG,
@@ -96,30 +98,22 @@ lib_agent_t *lib_agent_new(const lib_agent_cfg_t *cfg,
     }
 
     if (cfg != NULL && cfg->name != NULL && cfg->name[0] != '\0') {
-        ag->name = lib_strdup_ex(cfg->name, &oom);
-        if (lib_unlikely(oom || ag->name == NULL)) {
-            lib_agent_free(ag);
-            lib_err_emit_msg(LIB_ERR_DOM_AGENT, LIB_ERR_NOMEM,
-                             "out of memory duplicating agent name");
-            return NULL;
-        }
-    } else {
-        ag->name = lib_strdup_ex("agent", &oom);
-        if (lib_unlikely(oom || ag->name == NULL)) {
-            lib_agent_free(ag);
-            lib_err_emit_msg(LIB_ERR_DOM_AGENT, LIB_ERR_NOMEM,
-                             "out of memory setting default agent name");
-            return NULL;
-        }
+        name_src = cfg->name;
+    }
+
+    ag->name = lib_strdup_ex(name_src, &oom);
+    if (lib_unlikely(oom || ag->name == NULL)) {
+        err_msg = (name_src == cfg->name)
+                      ? "out of memory duplicating agent name"
+                      : "out of memory setting default agent name";
+        goto fail_oom;
     }
 
     if (cfg != NULL && cfg->role_tag != NULL && cfg->role_tag[0] != '\0') {
         ag->role_tag = lib_strdup_ex(cfg->role_tag, &oom);
         if (lib_unlikely(oom || ag->role_tag == NULL)) {
-            lib_agent_free(ag);
-            lib_err_emit_msg(LIB_ERR_DOM_AGENT, LIB_ERR_NOMEM,
-                             "out of memory duplicating agent role_tag");
-            return NULL;
+            err_msg = "out of memory duplicating agent role_tag";
+            goto fail_oom;
         }
     }
 
@@ -134,6 +128,11 @@ lib_agent_t *lib_agent_new(const lib_agent_cfg_t *cfg,
     ag->cancel_req  = 0;
 
     return ag;
+
+fail_oom:
+    lib_agent_free(ag);
+    lib_err_emit_msg(LIB_ERR_DOM_AGENT, LIB_ERR_NOMEM, "%s", err_msg);
+    return NULL;
 }
 
 void lib_agent_free(lib_agent_t *ag)
@@ -223,6 +222,13 @@ lib_agent_err_t lib_agent_step(lib_agent_t           *ag,
 
     /* Clear stale TLS error before callback so we preserve any specific error it emits. */
     lib_err_clear();
+
+    /**
+     * Call the LLM callback to get the next action.
+     * If it fails, transition to ABORTED and emit a fallback error only 
+     * if none was already recorded. 
+     * Snapshot partial step info before returning LIB_AGENT_ERR_LLM.
+     */
     rc = ag->ops.on_llm(ag->user_ctx, ag->name, cur_step, &kind);
     if (lib_unlikely(rc != LIB_AGENT_OK)) {
         ag->state = LIB_AGENT_ST_ABORTED;
@@ -235,6 +241,9 @@ lib_agent_err_t lib_agent_step(lib_agent_t           *ag,
         return LIB_AGENT_ERR_LLM;
     }
 
+    /**
+     * if agent cancelled during the LLM callback, abort immediately and return.
+     */
     if (lib_unlikely(ag->cancel_req)) {
         rc = lib_agent_abort(ag, LIB_AGENT_ERR_ABORT, LIB_ERR_STATE,
                              "agent cancelled after llm");
@@ -242,6 +251,15 @@ lib_agent_err_t lib_agent_step(lib_agent_t           *ag,
         return rc;
     }
 
+    /**
+     * If the LLM callback returned a FINAL turn, increment the step count,
+     * transition to DONE, and return the step info.  If the optional on_step
+     * hook is registered, call it with a snapshot of the completed step.  If
+     * it returns non-zero, abort the agent and return LIB_AGENT_ERR_ABORT.  The
+     * caller can check the agent's state and the last error code to determine
+     * the reason for the abort.  The step info is always filled in @p out_info, 
+     * even if the hook aborts the agent.
+     */
     if (kind == LIB_AGENT_TURN_FINAL) {
         ag->step_cnt++;
         ag->state = LIB_AGENT_ST_DONE;
@@ -258,6 +276,12 @@ lib_agent_err_t lib_agent_step(lib_agent_t           *ag,
 
     ag->state = LIB_AGENT_ST_TOOL_EXEC;
     lib_err_clear();
+
+    /* 
+     * Execute pending tool calls for the current step; transition to ABORTED
+     * on failure, emit a fallback error only if none was already recorded,
+     * and snapshot partial step info before returning LIB_AGENT_ERR_TOOL. 
+     */
     rc = ag->ops.on_tools(ag->user_ctx, ag->name, cur_step, &calls, &errors);
     if (lib_unlikely(rc != LIB_AGENT_OK)) {
         ag->state = LIB_AGENT_ST_ABORTED;
@@ -287,6 +311,13 @@ lib_agent_err_t lib_agent_step(lib_agent_t           *ag,
         return rc;
     }
 
+    /**
+     * If the optional on_step hook is registered, call it with a snapshot of
+     * the completed step.  If it returns non-zero, abort the agent and return
+     * LIB_AGENT_ERR_ABORT.  The caller can check the agent's state and the
+     * last error code to determine the reason for the abort.  The step info is
+     * always filled in @p out_info, even if the hook aborts the agent.
+     */
     if (ag->ops.on_step != NULL) {
         lib_agent_fill_info(ag, calls, errors, &snap);
         if (lib_unlikely(ag->ops.on_step(ag->user_ctx, ag->name, &snap) != 0)) {
@@ -321,9 +352,11 @@ lib_agent_err_t lib_agent_run(lib_agent_t           *ag,
 
     while (ag->state == LIB_AGENT_ST_IDLE) {
         rc = lib_agent_step(ag, out_info);
+
         if (lib_unlikely(rc != LIB_AGENT_OK)) {
             return rc;
         }
+
         if (ag->state == LIB_AGENT_ST_DONE) {
             return LIB_AGENT_OK;
         }

@@ -2,6 +2,58 @@
  * Copyright (c) 2026 yanrbts
  *
  * This library is free software; you can redistribute it and/or modify it
+ * 
+ * Example output:
+ * {
+ *   "model": "gpt-4o-mini",
+ *   "temperature": 0.2,
+ *   "max_tokens": 1024,
+ *   "messages": [
+ *     {
+ *       "role": "system",
+ *       "content": "You are a helpful assistant."
+ *     },
+ *     {
+ *       "role": "user",
+ *       "content": "What is the weather in Paris?"
+ *     },
+ *     {
+ *       "role": "assistant",
+ *       "content": null,
+ *       "tool_calls": [
+ *         {
+ *           "id": "call_01",
+ *           "type": "function",
+ *           "function": {
+ *             "name": "get_weather",
+ *             "arguments": "{\"city\":\"Paris\"}"
+ *           }
+ *         }
+ *       ]
+ *     },
+ *     {
+ *       "role": "tool",
+ *       "content": "{\"temp_c\":14}",
+ *       "tool_call_id": "call_01"
+ *     }
+ *   ],
+ *   "tools": [
+ *     {
+ *       "type": "function",
+ *       "function": {
+ *         "name": "get_weather",
+ *         "description": "Get current weather by city",
+ *         "parameters": {
+ *           "type": "object",
+ *           "properties": {
+ *             "city": { "type": "string" }
+ *           },
+ *           "required": ["city"]
+ *         }
+ *       }
+ *     }
+ *   ]
+ * }
  */
 
 #include "lib_llm.h"
@@ -10,6 +62,7 @@
 #include "cJSON.h"
 
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -48,6 +101,12 @@ typedef enum {
     LLM_KEY_FINISH_REASON,
     LLM_KEY_COUNT
 } llm_json_key_t;
+
+typedef struct {
+    int    bad_arg;
+    int    bad_is_tool;
+    size_t bad_index;
+} lib_llm_build_diag_t;
 
 static const char *const k_llm_json_keys[LLM_KEY_COUNT] = {
     [LLM_KEY_MODEL]             = "model",
@@ -120,11 +179,8 @@ static int lib_llm_has_non_ws(const char *s)
 
 static int lib_llm_attach_obj(cJSON *parent, llm_json_key_t key, cJSON *child)
 {
-    if (lib_unlikely(parent == NULL || child == NULL)) {
-        cJSON_Delete(child);
-        return 0;
-    }
-    if (lib_unlikely(!cJSON_AddItemToObject(parent, LLM_K(key), child))) {
+    if (lib_unlikely(parent == NULL || child == NULL ||
+                     !cJSON_AddItemToObject(parent, LLM_K(key), child))) {
         cJSON_Delete(child);
         return 0;
     }
@@ -133,11 +189,7 @@ static int lib_llm_attach_obj(cJSON *parent, llm_json_key_t key, cJSON *child)
 
 static int lib_llm_push_array(cJSON *arr, cJSON *item)
 {
-    if (lib_unlikely(arr == NULL || item == NULL)) {
-        cJSON_Delete(item);
-        return 0;
-    }
-    if (lib_unlikely(!cJSON_AddItemToArray(arr, item))) {
+    if (lib_unlikely(arr == NULL || item == NULL || !cJSON_AddItemToArray(arr, item))) {
         cJSON_Delete(item);
         return 0;
     }
@@ -172,12 +224,11 @@ static cJSON *lib_llm_encode_call_item(const lib_llm_tool_call_t *tc)
         goto fail;
     }
 
-    /* transfers ownership of fn */
+    /* Ownership of fn transfers to item on success. */
     if (!lib_llm_attach_obj(item, LLM_KEY_FUNCTION, fn)) {
         fn = NULL;
         goto fail;
     }
-    fn = NULL;
     return item;
 
 fail:
@@ -186,14 +237,58 @@ fail:
     return NULL;
 }
 
+static int lib_llm_encode_msg_content(cJSON *mobj, const lib_llm_msg_t *msg)
+{
+    if (msg->content != NULL) {
+        return cJSON_AddStringToObject(mobj, LLM_K(LLM_KEY_CONTENT), msg->content) != NULL;
+    }
+    if (msg->role == LIB_LLM_ROLE_TOOL) {
+        return cJSON_AddStringToObject(mobj, LLM_K(LLM_KEY_CONTENT), LLM_VAL_EMPTY_STR) != NULL;
+    }
+    if (msg->role == LIB_LLM_ROLE_ASSISTANT && msg->tool_count > 0u) {
+        return cJSON_AddNullToObject(mobj, LLM_K(LLM_KEY_CONTENT)) != NULL;
+    }
+    return 1;
+}
+
+static int lib_llm_encode_msg_calls(cJSON *mobj, const lib_llm_msg_t *msg)
+{
+    cJSON *arr;
+    size_t i;
+
+    if (!(msg->role == LIB_LLM_ROLE_ASSISTANT && msg->tool_count > 0u)) {
+        return 1;
+    }
+    if (lib_unlikely(msg->tool_calls == NULL)) {
+        return 0;
+    }
+
+    arr = cJSON_CreateArray();
+    if (lib_unlikely(arr == NULL)) {
+        return 0;
+    }
+
+    for (i = 0; i < msg->tool_count; i++) {
+        cJSON *call_obj = lib_llm_encode_call_item(&msg->tool_calls[i]);
+        if (lib_unlikely(call_obj == NULL || !lib_llm_push_array(arr, call_obj))) {
+            cJSON_Delete(arr);
+            return 0;
+        }
+    }
+
+    /* Ownership of arr transfers to mobj on success. */
+    if (!lib_llm_attach_obj(mobj, LLM_KEY_TOOL_CALLS, arr)) {
+        return 0;
+    }
+    return 1;
+}
+
 static cJSON *lib_llm_encode_msg(const lib_llm_msg_t *msg)
 {
     cJSON      *mobj = NULL;
-    cJSON      *arr  = NULL;
     const char *rstr;
-    size_t      i;
 
-    if (lib_unlikely(msg == NULL)) {
+    if (lib_unlikely(msg == NULL || (msg->tool_calls != NULL && msg->tool_count == 0u))) {
         return NULL;
     }
 
@@ -202,76 +297,55 @@ static cJSON *lib_llm_encode_msg(const lib_llm_msg_t *msg)
         return NULL;
     }
 
-    if (lib_unlikely(msg->tool_calls != NULL && msg->tool_count == 0u)) {
-        return NULL;
-    }
-
     mobj = cJSON_CreateObject();
     if (lib_unlikely(mobj == NULL)) {
         return NULL;
     }
 
-    if (!cJSON_AddStringToObject(mobj, LLM_K(LLM_KEY_ROLE), rstr)) {
+    if (!cJSON_AddStringToObject(mobj, LLM_K(LLM_KEY_ROLE), rstr) ||
+        !lib_llm_encode_msg_content(mobj, msg)) {
         goto fail;
     }
 
-    if (msg->content != NULL) {
-        if (!cJSON_AddStringToObject(mobj, LLM_K(LLM_KEY_CONTENT), msg->content)) {
-            goto fail;
-        }
-    } else if (msg->role == LIB_LLM_ROLE_TOOL) {
-        if (!cJSON_AddStringToObject(mobj, LLM_K(LLM_KEY_CONTENT), LLM_VAL_EMPTY_STR)) {
-            goto fail;
-        }
-    } else if (msg->role == LIB_LLM_ROLE_ASSISTANT && msg->tool_count > 0u) {
-        if (!cJSON_AddNullToObject(mobj, LLM_K(LLM_KEY_CONTENT))) {
-            goto fail;
-        }
-    }
-
-    if (msg->name != NULL && msg->name[0] != '\0') {
-        if (!cJSON_AddStringToObject(mobj, LLM_K(LLM_KEY_NAME), msg->name)) {
-            goto fail;
-        }
+    if (msg->name != NULL && msg->name[0] != '\0' &&
+        !cJSON_AddStringToObject(mobj, LLM_K(LLM_KEY_NAME), msg->name)) {
+        goto fail;
     }
 
     if (msg->role == LIB_LLM_ROLE_TOOL) {
         if (lib_unlikely(msg->tool_call_id == NULL || msg->tool_call_id[0] == '\0')) {
             goto fail;
         }
-        if (!cJSON_AddStringToObject(mobj, LLM_K(LLM_KEY_TOOL_CALL_ID),
-                                     msg->tool_call_id)) {
+        if (!cJSON_AddStringToObject(mobj, LLM_K(LLM_KEY_TOOL_CALL_ID), msg->tool_call_id)) {
             goto fail;
         }
     }
 
-    if (msg->role == LIB_LLM_ROLE_ASSISTANT && msg->tool_count > 0u) {
-        if (lib_unlikely(msg->tool_calls == NULL)) {
-            goto fail;
-        }
-        arr = cJSON_CreateArray();
-        if (lib_unlikely(arr == NULL)) {
-            goto fail;
-        }
-        for (i = 0; i < msg->tool_count; i++) {
-            cJSON *call_obj = lib_llm_encode_call_item(&msg->tool_calls[i]);
-            if (lib_unlikely(call_obj == NULL || !lib_llm_push_array(arr, call_obj))) {
-                goto fail;
-            }
-        }
-        if (!lib_llm_attach_obj(mobj, LLM_KEY_TOOL_CALLS, arr)) {
-            arr = NULL;
-            goto fail;
-        }
-        arr = NULL;
+    if (!lib_llm_encode_msg_calls(mobj, msg)) {
+        goto fail;
     }
 
     return mobj;
 
 fail:
-    cJSON_Delete(arr);
     cJSON_Delete(mobj);
     return NULL;
+}
+
+static cJSON *lib_llm_parse_tool_schema(const char *schema_json)
+{
+    cJSON *schema;
+
+    if (!lib_llm_has_non_ws(schema_json)) {
+        return cJSON_CreateObject();
+    }
+
+    schema = cJSON_Parse(schema_json);
+    if (lib_unlikely(schema == NULL || !cJSON_IsObject(schema))) {
+        cJSON_Delete(schema);
+        return NULL;
+    }
+    return schema;
 }
 
 static cJSON *lib_llm_encode_tool_def(const lib_llm_tool_def_t *tdef)
@@ -284,17 +358,9 @@ static cJSON *lib_llm_encode_tool_def(const lib_llm_tool_def_t *tdef)
         return NULL;
     }
 
-    if (lib_llm_has_non_ws(tdef->schema_json)) {
-        schema = cJSON_Parse(tdef->schema_json);
-        if (lib_unlikely(schema == NULL || !cJSON_IsObject(schema))) {
-            cJSON_Delete(schema);
-            return NULL;
-        }
-    } else {
-        schema = cJSON_CreateObject();
-        if (lib_unlikely(schema == NULL)) {
-            return NULL;
-        }
+    schema = lib_llm_parse_tool_schema(tdef->schema_json);
+    if (lib_unlikely(schema == NULL)) {
+        return NULL;
     }
 
     item = cJSON_CreateObject();
@@ -308,11 +374,9 @@ static cJSON *lib_llm_encode_tool_def(const lib_llm_tool_def_t *tdef)
         goto fail;
     }
 
-    if (tdef->description != NULL && tdef->description[0] != '\0') {
-        if (!cJSON_AddStringToObject(fn, LLM_K(LLM_KEY_DESCRIPTION),
-                                     tdef->description)) {
-            goto fail;
-        }
+    if (tdef->description != NULL && tdef->description[0] != '\0' &&
+        !cJSON_AddStringToObject(fn, LLM_K(LLM_KEY_DESCRIPTION), tdef->description)) {
+        goto fail;
     }
 
     if (!lib_llm_attach_obj(fn, LLM_KEY_PARAMETERS, schema)) {
@@ -325,7 +389,6 @@ static cJSON *lib_llm_encode_tool_def(const lib_llm_tool_def_t *tdef)
         fn = NULL;
         goto fail;
     }
-    fn = NULL;
     return item;
 
 fail:
@@ -335,27 +398,89 @@ fail:
     return NULL;
 }
 
+static void lib_llm_mark_bad_arg(lib_llm_build_diag_t *diag, int is_tool, size_t idx)
+{
+    if (diag == NULL) {
+        return;
+    }
+    diag->bad_arg     = 1;
+    diag->bad_is_tool = is_tool;
+    diag->bad_index   = idx;
+}
+
+static int lib_llm_add_gen_params(cJSON *root, const lib_llm_cfg_t *cfg)
+{
+    if (!cJSON_AddStringToObject(root, LLM_K(LLM_KEY_MODEL), cfg->model)) {
+        return 0;
+    }
+    if (cfg->temperature >= 0.0 &&
+        !cJSON_AddNumberToObject(root, LLM_K(LLM_KEY_TEMPERATURE), cfg->temperature)) {
+        return 0;
+    }
+    if (cfg->max_tokens > 0 &&
+        !cJSON_AddNumberToObject(root, LLM_K(LLM_KEY_MAX_TOKENS), cfg->max_tokens)) {
+        return 0;
+    }
+    return 1;
+}
+
+static int lib_llm_add_tools_array(cJSON *root,
+                                   const lib_llm_tool_def_t *tools,
+                                   size_t tool_count,
+                                   lib_llm_build_diag_t *diag)
+{
+    cJSON *tarr;
+    size_t i;
+
+    if (tools == NULL || tool_count == 0u) {
+        return 1;
+    }
+
+    tarr = cJSON_CreateArray();
+    if (lib_unlikely(tarr == NULL)) {
+        return 0;
+    }
+
+    for (i = 0; i < tool_count; i++) {
+        cJSON *tobj = lib_llm_encode_tool_def(&tools[i]);
+        if (lib_unlikely(tobj == NULL)) {
+            lib_llm_mark_bad_arg(diag, 1, i);
+            cJSON_Delete(tarr);
+            return 0;
+        }
+        if (lib_unlikely(!lib_llm_push_array(tarr, tobj))) {
+            cJSON_Delete(tarr);
+            return 0;
+        }
+    }
+
+    if (lib_unlikely(!lib_llm_attach_obj(root, LLM_KEY_TOOLS, tarr))) {
+        return 0;
+    }
+    return 1;
+}
+
+/**
+ * Builds a JSON string for an LLM request based on the provided context, messages, and tools.
+ * If any message or tool definition fails to encode, the function marks it as a bad argument
+ * in the diag structure and returns NULL. The caller is responsible for freeing the returned string.
+ */
 static char *lib_llm_build_req_json(const lib_llm_ctx_t *ctx,
                                     const lib_llm_msg_t *msgs,
                                     size_t msg_count,
                                     const lib_llm_tool_def_t *tools,
                                     size_t tool_count,
-                                    int *bad_arg,
-                                    int *bad_is_tool,
-                                    size_t *bad_index)
+                                    lib_llm_build_diag_t *diag)
 {
     cJSON *root = NULL;
     cJSON *marr = NULL;
-    cJSON *tarr = NULL;
     char  *body = NULL;
     size_t i;
 
-    *bad_arg = 0;
-    if (bad_is_tool != NULL) {
-        *bad_is_tool = 0;
-    }
-    if (bad_index != NULL) {
-        *bad_index = (size_t)-1;
+    if (diag != NULL) {
+        diag->bad_arg     = 0;
+        diag->bad_is_tool = 0;
+        diag->bad_index   = (size_t)-1;
     }
 
     root = cJSON_CreateObject();
@@ -364,34 +489,25 @@ static char *lib_llm_build_req_json(const lib_llm_ctx_t *ctx,
         goto fail;
     }
 
-    if (!cJSON_AddStringToObject(root, LLM_K(LLM_KEY_MODEL), ctx->cfg.model)) {
+    /**
+     * Add the general parameters (model, temperature, max_tokens) to the root object.
+     * If this fails, we cannot proceed with building the request JSON.
+     */
+    if (!lib_llm_add_gen_params(root, &ctx->cfg)) {
         goto fail;
     }
 
-    if (ctx->cfg.temperature >= 0.0) {
-        if (!cJSON_AddNumberToObject(root, LLM_K(LLM_KEY_TEMPERATURE),
-                                     ctx->cfg.temperature)) {
-            goto fail;
-        }
-    }
-
-    if (ctx->cfg.max_tokens > 0) {
-        if (!cJSON_AddNumberToObject(root, LLM_K(LLM_KEY_MAX_TOKENS),
-                                     ctx->cfg.max_tokens)) {
-            goto fail;
-        }
-    }
-
+    /**
+     * Add the messages array to the root object. 
+     * Each message is encoded into a JSON object and pushed into the array.
+     * If any message fails to encode, we mark it as a bad argument and abort the process. 
+     * The messages array is then attached to the root object.
+     * If this fails, we cannot proceed with building the request JSON.
+     */
     for (i = 0; i < msg_count; i++) {
         cJSON *mobj = lib_llm_encode_msg(&msgs[i]);
         if (lib_unlikely(mobj == NULL)) {
-            *bad_arg = 1;
-            if (bad_is_tool != NULL) {
-                *bad_is_tool = 0;
-            }
-            if (bad_index != NULL) {
-                *bad_index = i;
-            }
+            lib_llm_mark_bad_arg(diag, 0, i);
             goto fail;
         }
         if (lib_unlikely(!lib_llm_push_array(marr, mobj))) {
@@ -405,32 +521,15 @@ static char *lib_llm_build_req_json(const lib_llm_ctx_t *ctx,
     }
     marr = NULL;
 
-    if (tools != NULL && tool_count > 0u) {
-        tarr = cJSON_CreateArray();
-        if (lib_unlikely(tarr == NULL)) {
-            goto fail;
-        }
-        for (i = 0; i < tool_count; i++) {
-            cJSON *tobj = lib_llm_encode_tool_def(&tools[i]);
-            if (lib_unlikely(tobj == NULL)) {
-                *bad_arg = 1;
-                if (bad_is_tool != NULL) {
-                    *bad_is_tool = 1;
-                }
-                if (bad_index != NULL) {
-                    *bad_index = i;
-                }
-                goto fail;
-            }
-            if (lib_unlikely(!lib_llm_push_array(tarr, tobj))) {
-                goto fail;
-            }
-        }
-        if (lib_unlikely(!lib_llm_attach_obj(root, LLM_KEY_TOOLS, tarr))) {
-            tarr = NULL;
-            goto fail;
-        }
-        tarr = NULL;
+    /**
+     * Add the tools array to the root object if any tools are provided.
+     * Each tool definition is encoded into a JSON object and pushed into the array.
+     * If any tool definition fails to encode, we mark it as a bad argument and abort the process. 
+     * The tools array is then attached to the root object.
+     * If this fails, we cannot proceed with building the request JSON.
+     */
+    if (lib_unlikely(!lib_llm_add_tools_array(root, tools, tool_count, diag))) {
+        goto fail;
     }
 
     body = cJSON_PrintUnformatted(root);
@@ -438,7 +537,6 @@ static char *lib_llm_build_req_json(const lib_llm_ctx_t *ctx,
     return body;
 
 fail:
-    cJSON_Delete(tarr);
     cJSON_Delete(marr);
     cJSON_Delete(root);
     return NULL;
@@ -466,13 +564,76 @@ static void lib_llm_extract_http_err_detail(const char *body, char *out, size_t 
     err_obj = cJSON_GetObjectItemCaseSensitive(root, LLM_K(LLM_KEY_ERROR));
     if (cJSON_IsObject(err_obj)) {
         msg = cJSON_GetObjectItemCaseSensitive(err_obj, LLM_K(LLM_KEY_MESSAGE));
-        if (cJSON_IsString(msg) && msg->valuestring != NULL &&
-            msg->valuestring[0] != '\0') {
+        if (cJSON_IsString(msg) && msg->valuestring != NULL && msg->valuestring[0] != '\0') {
             (void)snprintf(out, out_sz, ": %s", msg->valuestring);
         }
     }
 
     cJSON_Delete(root);
+}
+
+static char *lib_llm_parse_call_args(const cJSON *args_j, int *oom)
+{
+    if (cJSON_IsString(args_j) && args_j->valuestring != NULL) {
+        return lib_strdup_ex(args_j->valuestring, oom);
+    }
+    if (cJSON_IsObject(args_j)) {
+        char *raw_args = cJSON_PrintUnformatted(args_j);
+        if (raw_args == NULL) {
+            *oom = 1;
+        }
+        return raw_args;
+    }
+    return lib_strdup_ex(LLM_VAL_EMPTY_JSON, oom);
+}
+
+static int lib_llm_parse_single_call(const cJSON *item,
+                                     size_t idx,
+                                     lib_llm_tool_call_t *out_call)
+{
+    const cJSON *id_j;
+    const cJSON *fn_j;
+    const cJSON *name_j;
+    const cJSON *args_j;
+    const char  *id_str;
+    int          oom = 0;
+
+    if (lib_unlikely(!cJSON_IsObject(item))) {
+        lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_PROTOCOL,
+                         "tool_calls[%zu] is not an object", idx);
+        return -1;
+    }
+
+    id_j   = cJSON_GetObjectItemCaseSensitive(item, LLM_K(LLM_KEY_ID));
+    fn_j   = cJSON_GetObjectItemCaseSensitive(item, LLM_K(LLM_KEY_FUNCTION));
+    name_j = cJSON_IsObject(fn_j)
+                 ? cJSON_GetObjectItemCaseSensitive(fn_j, LLM_K(LLM_KEY_NAME))
+                 : NULL;
+    args_j = cJSON_IsObject(fn_j)
+                 ? cJSON_GetObjectItemCaseSensitive(fn_j, LLM_K(LLM_KEY_ARGUMENTS))
+                 : NULL;
+
+    if (lib_unlikely(!cJSON_IsString(name_j) || name_j->valuestring == NULL ||
+                     name_j->valuestring[0] == '\0')) {
+        lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_NOT_FOUND,
+                         "tool_calls[%zu] missing function.name", idx);
+        return -1;
+    }
+
+    id_str = (cJSON_IsString(id_j) && id_j->valuestring != NULL)
+                 ? id_j->valuestring
+                 : LLM_VAL_EMPTY_STR;
+
+    out_call->id        = lib_strdup_ex(id_str, &oom);
+    out_call->name      = lib_strdup_ex(name_j->valuestring, &oom);
+    out_call->args_json = lib_llm_parse_call_args(args_j, &oom);
+
+    if (lib_unlikely(oom != 0)) {
+        lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_NOMEM,
+                         "out of memory parsing tool_calls[%zu]", idx);
+        return 1;
+    }
+    return 0;
 }
 
 static lib_llm_err_t lib_llm_parse_calls(lib_llm_ctx_t *ctx,
@@ -482,7 +643,7 @@ static lib_llm_err_t lib_llm_parse_calls(lib_llm_ctx_t *ctx,
     (void)ctx;
 
     size_t               n;
-    size_t               idx;
+    size_t               idx = 0;
     lib_llm_tool_call_t *list;
     const cJSON         *item;
 
@@ -497,67 +658,17 @@ static lib_llm_err_t lib_llm_parse_calls(lib_llm_ctx_t *ctx,
 
     list = (lib_llm_tool_call_t *)calloc(n, sizeof(*list));
     if (lib_unlikely(list == NULL)) {
-        lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_NOMEM, "out of memory allocating tool_calls");
+        lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_NOMEM,
+                         "out of memory allocating tool_calls");
         return LIB_LLM_ERR_MEM;
     }
 
-    idx = 0;
     cJSON_ArrayForEach(item, calls_arr) {
-        const cJSON *id_j;
-        const cJSON *fn_j;
-        const cJSON *name_j;
-        const cJSON *args_j;
-        const char  *id_str;
-        int          oom = 0;
-
-        if (lib_unlikely(!cJSON_IsObject(item))) {
-            lib_llm_free_calls(list, idx);
-            lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_PROTOCOL, "tool_calls[%zu] is not an object", idx);
-            return LIB_LLM_ERR_PROTO;
-        }
-
-        id_j   = cJSON_GetObjectItemCaseSensitive(item, LLM_K(LLM_KEY_ID));
-        fn_j   = cJSON_GetObjectItemCaseSensitive(item, LLM_K(LLM_KEY_FUNCTION));
-        name_j = cJSON_IsObject(fn_j)
-                     ? cJSON_GetObjectItemCaseSensitive(fn_j, LLM_K(LLM_KEY_NAME))
-                     : NULL;
-        args_j = cJSON_IsObject(fn_j)
-                     ? cJSON_GetObjectItemCaseSensitive(fn_j, LLM_K(LLM_KEY_ARGUMENTS))
-                     : NULL;
-
-        if (lib_unlikely(!cJSON_IsString(name_j) || name_j->valuestring == NULL ||
-                         name_j->valuestring[0] == '\0')) {
-            lib_llm_free_calls(list, idx);
-            lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_NOT_FOUND,
-                            "tool_calls[%zu] missing function.name", idx);
-            return LIB_LLM_ERR_PROTO;
-        }
-
-        id_str = (cJSON_IsString(id_j) && id_j->valuestring != NULL)
-                     ? id_j->valuestring
-                     : LLM_VAL_EMPTY_STR;
-
-        list[idx].id   = lib_strdup_ex(id_str, &oom);
-        list[idx].name = lib_strdup_ex(name_j->valuestring, &oom);
-
-        if (cJSON_IsString(args_j) && args_j->valuestring != NULL) {
-            list[idx].args_json = lib_strdup_ex(args_j->valuestring, &oom);
-        } else if (cJSON_IsObject(args_j)) {
-            char *raw_args = cJSON_PrintUnformatted(args_j);
-            if (raw_args == NULL) {
-                oom = 1;
-            } else {
-                list[idx].args_json = raw_args;
-            }
-        } else {
-            list[idx].args_json = lib_strdup_ex(LLM_VAL_EMPTY_JSON, &oom);
-        }
-
-        if (lib_unlikely(oom != 0)) {
-            lib_llm_free_calls(list, idx + 1u);
-            lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_NOMEM,
-                            "out of memory parsing tool_calls[%zu]", idx);
-            return LIB_LLM_ERR_MEM;
+        int rc = lib_llm_parse_single_call(item, idx, &list[idx]);
+        if (lib_unlikely(rc != 0)) {
+            /* Include idx on OOM so partially allocated fields on idx are freed. */
+            lib_llm_free_calls(list, (rc > 0) ? (idx + 1u) : idx);
+            return (rc > 0) ? LIB_LLM_ERR_MEM : LIB_LLM_ERR_PROTO;
         }
         idx++;
     }
@@ -594,6 +705,18 @@ static void lib_llm_parse_usage(const cJSON *root, lib_llm_usage_t *usage)
     }
 }
 
+static int lib_llm_dup_optional_str(const cJSON *obj, llm_json_key_t key, char **out)
+{
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(obj, LLM_K(key));
+    int          oom  = 0;
+
+    if (!cJSON_IsString(item) || item->valuestring == NULL) {
+        return 0;
+    }
+    *out = lib_strdup_ex(item->valuestring, &oom);
+    return (oom != 0) ? -1 : 0;
+}
+
 static lib_llm_err_t lib_llm_parse_resp(lib_llm_ctx_t *ctx,
                                         const char *raw_body,
                                         lib_llm_res_t *out_res)
@@ -602,37 +725,27 @@ static lib_llm_err_t lib_llm_parse_resp(lib_llm_ctx_t *ctx,
     const cJSON  *api_err;
     const cJSON  *choices;
     const cJSON  *first;
-    const cJSON  *finish;
     const cJSON  *msg;
-    const cJSON  *content;
     const cJSON  *calls;
-    int           oom = 0;
+    const char   *fail_reason = NULL;
     lib_llm_err_t crc;
 
     root = cJSON_Parse(raw_body);
     if (lib_unlikely(root == NULL || !cJSON_IsObject(root))) {
-        cJSON_Delete(root);
-        lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_PROTOCOL, "invalid JSON in LLM response");
-        return LIB_LLM_ERR_PROTO;
+        fail_reason = "invalid JSON in LLM response";
+        goto fail_proto;
     }
 
     api_err = cJSON_GetObjectItemCaseSensitive(root, LLM_K(LLM_KEY_ERROR));
     if (cJSON_IsObject(api_err)) {
         const cJSON *emsg = cJSON_GetObjectItemCaseSensitive(api_err, LLM_K(LLM_KEY_MESSAGE));
-        out_res->raw_json = lib_strdup_ex(raw_body, NULL);
+
         lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_PROTOCOL, "LLM API error: %s",
-                        (cJSON_IsString(emsg) && emsg->valuestring != NULL)
-                            ? emsg->valuestring
-                            : "unknown error");
+                         (cJSON_IsString(emsg) && emsg->valuestring != NULL)
+                             ? emsg->valuestring
+                             : "unknown error");
         cJSON_Delete(root);
         return LIB_LLM_ERR_API;
-    }
-
-    out_res->raw_json = lib_strdup_ex(raw_body, &oom);
-    if (lib_unlikely(oom != 0)) {
-        cJSON_Delete(root);
-        lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_NOMEM, "out of memory storing raw_json");
-        return LIB_LLM_ERR_MEM;
     }
 
     lib_llm_parse_usage(root, &out_res->usage);
@@ -640,46 +753,64 @@ static lib_llm_err_t lib_llm_parse_resp(lib_llm_ctx_t *ctx,
     choices = cJSON_GetObjectItemCaseSensitive(root, LLM_K(LLM_KEY_CHOICES));
     first   = cJSON_IsArray(choices) ? cJSON_GetArrayItem(choices, 0) : NULL;
     if (lib_unlikely(!cJSON_IsObject(first))) {
-        cJSON_Delete(root);
-        lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_PROTOCOL, "LLM response missing choices[0]");
-        return LIB_LLM_ERR_PROTO;
+        fail_reason = "LLM response missing choices[0]";
+        goto fail_proto;
     }
 
-    finish = cJSON_GetObjectItemCaseSensitive(first, LLM_K(LLM_KEY_FINISH_REASON));
-    if (cJSON_IsString(finish) && finish->valuestring != NULL) {
-        out_res->finish_reason = lib_strdup_ex(finish->valuestring, &oom);
-        if (lib_unlikely(oom != 0)) {
-            cJSON_Delete(root);
-            lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_NOMEM, "out of memory parsing finish_reason");
-            return LIB_LLM_ERR_MEM;
-        }
+    if (lib_unlikely(lib_llm_dup_optional_str(first, LLM_KEY_FINISH_REASON,
+                                              &out_res->finish_reason) != 0)) {
+        fail_reason = "out of memory parsing finish_reason";
+        goto fail_nomem;
     }
 
     msg = cJSON_GetObjectItemCaseSensitive(first, LLM_K(LLM_KEY_MESSAGE));
     if (lib_unlikely(!cJSON_IsObject(msg))) {
-        cJSON_Delete(root);
-        lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_PROTOCOL, "LLM choice missing message object");
-        return LIB_LLM_ERR_PROTO;
+        fail_reason = "LLM choice missing message object";
+        goto fail_proto;
     }
 
-    content = cJSON_GetObjectItemCaseSensitive(msg, LLM_K(LLM_KEY_CONTENT));
-    if (cJSON_IsString(content) && content->valuestring != NULL) {
-        out_res->text = lib_strdup_ex(content->valuestring, &oom);
-        if (lib_unlikely(oom != 0)) {
-            cJSON_Delete(root);
-            lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_NOMEM, "out of memory copying message content");
-            return LIB_LLM_ERR_MEM;
-        }
+    if (lib_unlikely(lib_llm_dup_optional_str(msg, LLM_KEY_CONTENT, &out_res->text) != 0)) {
+        fail_reason = "out of memory copying message content";
+        goto fail_nomem;
     }
 
     calls = cJSON_GetObjectItemCaseSensitive(msg, LLM_K(LLM_KEY_TOOL_CALLS));
     crc   = lib_llm_parse_calls(ctx, calls, out_res);
+    if (lib_unlikely(crc != LIB_LLM_OK)) {
+        cJSON_Delete(root);
+        return crc;
+    }
+
+    out_res->raw_json = lib_strdup_ex(raw_body, NULL);
     cJSON_Delete(root);
-    return crc;
+    return LIB_LLM_OK;
+
+fail_proto:
+    cJSON_Delete(root);
+    lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_PROTOCOL, "%s", fail_reason);
+    return LIB_LLM_ERR_PROTO;
+
+fail_nomem:
+    cJSON_Delete(root);
+    lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_NOMEM, "%s", fail_reason);
+    return LIB_LLM_ERR_MEM;
 }
 
-static int lib_llm_cfg_init_owned(lib_llm_cfg_t *dst, const lib_llm_cfg_t *src, int *oom)
+static void lib_llm_cfg_reset(lib_llm_cfg_t *cfg)
 {
+    if (cfg == NULL) {
+        return;
+    }
+    free((void *)(uintptr_t)cfg->endpoint);
+    free((void *)(uintptr_t)cfg->model);
+    free((void *)(uintptr_t)cfg->api_key);
+    memset(cfg, 0, sizeof(*cfg));
+}
+
+static int lib_llm_cfg_init_owned(lib_llm_cfg_t *dst, const lib_llm_cfg_t *src)
+{
+    int oom = 0;
+
     memset(dst, 0, sizeof(*dst));
 
     dst->io          = src->io;
@@ -688,14 +819,14 @@ static int lib_llm_cfg_init_owned(lib_llm_cfg_t *dst, const lib_llm_cfg_t *src, 
     dst->temperature = src->temperature;
     dst->max_tokens  = src->max_tokens;
 
-    dst->endpoint = lib_strdup_ex(src->endpoint, oom);
-    dst->model    = lib_strdup_ex(src->model, oom);
+    dst->endpoint = lib_strdup_ex(src->endpoint, &oom);
+    dst->model    = lib_strdup_ex(src->model, &oom);
     if (src->api_key != NULL && src->api_key[0] != '\0') {
-        dst->api_key = lib_strdup_ex(src->api_key, oom);
+        dst->api_key = lib_strdup_ex(src->api_key, &oom);
     }
 
-    if (*oom != 0 || dst->endpoint == NULL || dst->model == NULL) {
-        *oom = 1;
+    if (oom != 0 || dst->endpoint == NULL || dst->model == NULL) {
+        lib_llm_cfg_reset(dst);
         return -1;
     }
     return 0;
@@ -704,7 +835,6 @@ static int lib_llm_cfg_init_owned(lib_llm_cfg_t *dst, const lib_llm_cfg_t *src, 
 lib_llm_ctx_t *lib_llm_open(const lib_llm_cfg_t *cfg)
 {
     lib_llm_ctx_t *ctx;
-    int            oom = 0;
 
     if (lib_unlikely(cfg == NULL || cfg->io.post == NULL ||
                      cfg->endpoint == NULL || cfg->endpoint[0] == '\0' ||
@@ -719,7 +849,7 @@ lib_llm_ctx_t *lib_llm_open(const lib_llm_cfg_t *cfg)
         return NULL;
     }
 
-    if (lib_unlikely(lib_llm_cfg_init_owned(&ctx->cfg, cfg, &oom) != 0)) {
+    if (lib_unlikely(lib_llm_cfg_init_owned(&ctx->cfg, cfg) != 0)) {
         lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_NOMEM, "out of memory duplicating config strings");
         lib_llm_close(ctx);
         return NULL;
@@ -733,10 +863,7 @@ void lib_llm_close(lib_llm_ctx_t *ctx)
     if (ctx == NULL) {
         return;
     }
-    free((void *)ctx->cfg.endpoint);
-    free((void *)ctx->cfg.model);
-    free((void *)ctx->cfg.api_key);
-    memset(ctx, 0, sizeof(*ctx));
+    lib_llm_cfg_reset(&ctx->cfg);
     free(ctx);
 }
 
@@ -747,6 +874,7 @@ void lib_llm_free_calls(lib_llm_tool_call_t *calls, size_t count)
     if (calls == NULL) {
         return;
     }
+
     for (i = 0; i < count; i++) {
         free(calls[i].id);
         free(calls[i].name);
@@ -761,11 +889,94 @@ void lib_llm_free_res(lib_llm_res_t *res)
     if (res == NULL) {
         return;
     }
+
     free(res->text);
     free(res->finish_reason);
     free(res->raw_json);
     lib_llm_free_calls(res->tool_calls, res->tool_count);
     memset(res, 0, sizeof(*res));
+}
+
+static lib_llm_err_t lib_llm_serialize_req(const lib_llm_ctx_t *ctx,
+                                           const lib_llm_msg_t *msgs,
+                                           size_t msg_count,
+                                           const lib_llm_tool_def_t *tools,
+                                           size_t tool_count,
+                                           char **out_json)
+{
+    lib_llm_build_diag_t diag;
+    char                *req_json;
+
+    if (lib_unlikely(out_json == NULL)) {
+        lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_INVALID_ARG, "out_json must not be NULL");
+        return LIB_LLM_ERR_ARG;
+    }
+
+    *out_json = NULL;
+
+    req_json = lib_llm_build_req_json(ctx, msgs, msg_count, tools, tool_count, &diag);
+    if (lib_likely(req_json != NULL)) {
+        *out_json = req_json;
+        return LIB_LLM_OK;
+    }
+
+    if (diag.bad_arg) {
+        if (diag.bad_is_tool) {
+            lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_INVALID_ARG,
+                             "invalid tool definition at index %zu", diag.bad_index);
+        } else {
+            lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_INVALID_ARG,
+                             "invalid message at index %zu", diag.bad_index);
+        }
+        return LIB_LLM_ERR_ARG;
+    }
+
+    lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_NOMEM,
+                     "out of memory serializing chat request");
+    return LIB_LLM_ERR_MEM;
+}
+
+static lib_llm_err_t lib_llm_exec_http(lib_llm_ctx_t *ctx,
+                                       const char *req_json,
+                                       char **out_resp_body)
+{
+    size_t        resp_len    = 0u;
+    int           http_status = 0;
+    lib_llm_err_t irc;
+
+    irc = ctx->cfg.io.post(ctx->cfg.io.ctx,
+                           ctx->cfg.endpoint,
+                           ctx->cfg.api_key,
+                           req_json,
+                           strlen(req_json),
+                           ctx->cfg.timeout_ms,
+                           ctx->cfg.max_resp_sz,
+                           out_resp_body,
+                           &resp_len,
+                           &http_status);
+    if (lib_unlikely(irc != LIB_LLM_OK)) {
+        free(*out_resp_body);
+        *out_resp_body = NULL;
+        lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_INTERNAL,
+                         "transport failed for '%s': %s",
+                         ctx->cfg.endpoint,
+                         lib_llm_strerror(irc));
+        return irc;
+    }
+
+    if (lib_unlikely(http_status < 200 || http_status >= 300)) {
+        char detail[192];
+
+        lib_llm_extract_http_err_detail(*out_resp_body, detail, sizeof(detail));
+        lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_PROTOCOL,
+                         "HTTP status %d from '%s'%s",
+                         http_status, ctx->cfg.endpoint, detail);
+        free(*out_resp_body);
+        *out_resp_body = NULL;
+        return LIB_LLM_ERR_HTTP;
+    }
+
+    return LIB_LLM_OK;
 }
 
 lib_llm_err_t lib_llm_chat(lib_llm_ctx_t *ctx,
@@ -775,88 +986,56 @@ lib_llm_err_t lib_llm_chat(lib_llm_ctx_t *ctx,
                            size_t tool_count,
                            lib_llm_res_t *out_res)
 {
-    char         *req_json    = NULL;
-    char         *resp_body   = NULL;
-    size_t        req_len;
-    size_t        resp_len    = 0u;
-    size_t        bad_index   = (size_t)-1;
-    int           http_status = 0;
-    int           bad_arg     = 0;
-    int           bad_is_tool = 0;
-    lib_llm_err_t irc;
-    lib_llm_err_t prc;
+    char         *req_json  = NULL;
+    char         *resp_body = NULL;
+    lib_llm_err_t rc;
     const char   *body;
 
     if (lib_unlikely(ctx == NULL || ctx->cfg.io.post == NULL ||
                      msgs == NULL || msg_count == 0u || out_res == NULL)) {
-        lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_INVALID_ARG, "invalid arguments to lib_llm_chat");
+        lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_INVALID_ARG,
+                         "invalid arguments to lib_llm_chat");
         return LIB_LLM_ERR_ARG;
     }
 
     if (lib_unlikely(tools == NULL && tool_count > 0u)) {
-        lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_INVALID_ARG, "tools is NULL but tool_count > 0");
+        lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_INVALID_ARG,
+                         "tools is NULL but tool_count > 0");
         return LIB_LLM_ERR_ARG;
     }
 
     memset(out_res, 0, sizeof(*out_res));
 
-    req_json = lib_llm_build_req_json(ctx, msgs, msg_count, tools, tool_count,
-                                      &bad_arg, &bad_is_tool, &bad_index);
-    if (lib_unlikely(req_json == NULL)) {
-        if (bad_arg) {
-            if (bad_is_tool) {
-                lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_INVALID_ARG, "invalid tool definition at index %zu", bad_index);
-            } else {
-                lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_INVALID_ARG, "invalid message at index %zu", bad_index);
-            }
-            return LIB_LLM_ERR_ARG;
-        }
-        lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_NOMEM, "out of memory serializing chat request");
-        return LIB_LLM_ERR_MEM;
+    /**
+     * Serialize the chat request into JSON.  If this fails, it is either due to an invalid argument
+     * (e.g., a message with an invalid role) or an out-of-memory condition.  In either case, 
+     * we return an error code and do not proceed to the HTTP request.
+     */
+    rc = lib_llm_serialize_req(ctx, msgs, msg_count, tools, tool_count, &req_json);
+    if (lib_unlikely(rc != LIB_LLM_OK)) {
+        return rc;
     }
 
-    req_len = strlen(req_json);
-    irc = ctx->cfg.io.post(ctx->cfg.io.ctx,
-                           ctx->cfg.endpoint,
-                           ctx->cfg.api_key,
-                           req_json,
-                           req_len,
-                           ctx->cfg.timeout_ms,
-                           ctx->cfg.max_resp_sz,
-                           &resp_body,
-                           &resp_len,
-                           &http_status);
+    /**
+     * Send the HTTP request to the LLM endpoint.  
+     * If this fails, it could be due to a transport error,
+     * an HTTP error status, or a timeout.  
+     * We return the appropriate error code and do not proceed to parsing the response.
+     */
+    rc = lib_llm_exec_http(ctx, req_json, &resp_body);
     free(req_json);
-    req_json = NULL;
-
-    if (lib_unlikely(irc != LIB_LLM_OK)) {
-        free(resp_body);
-        lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_INTERNAL,
-                        "transport failed for '%s': %s",
-                        ctx->cfg.endpoint,
-                        lib_llm_strerror(irc));
-        return irc;
-    }
-
-    if (lib_unlikely(http_status < 200 || http_status >= 300)) {
-        char detail[192];
-
-        lib_llm_extract_http_err_detail(resp_body, detail, sizeof(detail));
-        lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_PROTOCOL,
-                        "HTTP status %d from '%s'%s",
-                        http_status, ctx->cfg.endpoint, detail);
-        free(resp_body);
-        return LIB_LLM_ERR_HTTP;
+    if (lib_unlikely(rc != LIB_LLM_OK)) {
+        return rc;
     }
 
     body = (resp_body != NULL) ? resp_body : LLM_VAL_EMPTY_STR;
-    prc  = lib_llm_parse_resp(ctx, body, out_res);
+    rc   = lib_llm_parse_resp(ctx, body, out_res);
     free(resp_body);
 
-    if (lib_unlikely(prc != LIB_LLM_OK)) {
+    if (lib_unlikely(rc != LIB_LLM_OK)) {
         lib_llm_free_res(out_res);
     }
-    return prc;
+    return rc;
 }
 
 const char *lib_llm_strerror(lib_llm_err_t err)
