@@ -73,13 +73,11 @@ typedef struct lib_mcp_prompt {
  *
  * Parameters:
  *   cfg    - Non-NULL stdio server launch and transport configuration.
- *   errbuf - Optional caller-provided buffer for formatted error diagnostics.
- *   errlen - Capacity of errbuf in bytes, including the null terminator.
  *
  * Return:
  *   Pointer to a newly allocated lib_mcp_ctx_t on success, or NULL on failure.
  */
-lib_mcp_ctx_t *lib_mcp_open(const lib_mcp_cfg_t *cfg, char *errbuf, size_t errlen);
+lib_mcp_ctx_t *lib_mcp_open(const lib_mcp_cfg_t *cfg);
 
 /*
  * Closes transport descriptors, terminates and reaps the child server process
@@ -101,17 +99,13 @@ void lib_mcp_close(lib_mcp_ctx_t *ctx);
  *   ctx       - Active MCP client context handle.
  *   out_tools - Non-NULL output pointer receiving the allocated tool descriptor array.
  *   out_count - Non-NULL output pointer receiving the number of elements in *out_tools.
- *   errbuf    - Optional caller-provided buffer for formatted error diagnostics.
- *   errlen    - Capacity of errbuf in bytes, including the null terminator.
  *
  * Return:
  *   LIB_MCP_OK on success, or a negative lib_mcp_err_t code on error.
  */
 lib_mcp_err_t lib_mcp_tools(lib_mcp_ctx_t *ctx,
                             lib_mcp_tool_t **out_tools,
-                            size_t *out_count,
-                            char *errbuf,
-                            size_t errlen);
+                            size_t *out_count);
 
 /*
  * Frees all heap memory owned by each element in tools and frees the array itself.
@@ -134,8 +128,6 @@ void lib_mcp_free_tools(lib_mcp_tool_t *tools, size_t count);
  *   name      - Non-empty name of the target MCP tool to invoke.
  *   args_json - Optional JSON object string specifying tool arguments; NULL or empty defaults to {}.
  *   out_res   - Non-NULL output structure receiving execution status and result payloads.
- *   errbuf    - Optional caller-provided buffer for formatted error diagnostics.
- *   errlen    - Capacity of errbuf in bytes, including the null terminator.
  *
  * Return:
  *   LIB_MCP_OK on success, or a negative lib_mcp_err_t code on error.
@@ -143,9 +135,7 @@ void lib_mcp_free_tools(lib_mcp_tool_t *tools, size_t count);
 lib_mcp_err_t lib_mcp_call(lib_mcp_ctx_t *ctx,
                            const char *name,
                            const char *args_json,
-                           lib_mcp_res_t *out_res,
-                           char *errbuf,
-                           size_t errlen);
+                           lib_mcp_res_t *out_res);
 
 /*
  * Releases heap buffers owned by res and resets all structure fields to zero.
@@ -176,9 +166,7 @@ void lib_mcp_free_res(lib_mcp_res_t *res);
  */
 lib_mcp_err_t lib_mcp_resources(lib_mcp_ctx_t *ctx,
                                 lib_mcp_resource_t **out_resources,
-                                size_t *out_count,
-                                char *errbuf,
-                                size_t errlen);
+                                size_t *out_count);
 
 /*
  * Frees all heap memory owned by each element in resources and frees the array itself.
@@ -208,9 +196,7 @@ void lib_mcp_free_resources(lib_mcp_resource_t *resources, size_t count);
  */
 lib_mcp_err_t lib_mcp_read_resource(lib_mcp_ctx_t *ctx,
                                     const char *uri,
-                                    lib_mcp_res_t *out_res,
-                                    char *errbuf,
-                                    size_t errlen);
+                                    lib_mcp_res_t *out_res);
 
 /* Prompts */
 
@@ -230,9 +216,7 @@ lib_mcp_err_t lib_mcp_read_resource(lib_mcp_ctx_t *ctx,
  */
 lib_mcp_err_t lib_mcp_prompts(lib_mcp_ctx_t *ctx,
                               lib_mcp_prompt_t **out_prompts,
-                              size_t *out_count,
-                              char *errbuf,
-                              size_t errlen);
+                              size_t *out_count);
 
 /*
  * Frees all heap memory owned by each prompt element and its argument array,
@@ -265,9 +249,7 @@ void lib_mcp_free_prompts(lib_mcp_prompt_t *prompts, size_t count);
 lib_mcp_err_t lib_mcp_get_prompt(lib_mcp_ctx_t *ctx,
                                  const char *name,
                                  const char *args_json,
-                                 lib_mcp_res_t *out_res,
-                                 char *errbuf,
-                                 size_t errlen);
+                                 lib_mcp_res_t *out_res);
 
 /*
  * Maps an error code to a static human-readable diagnostic description.

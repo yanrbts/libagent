@@ -251,14 +251,13 @@ static void demo_print_result(const char *kind, const char *target,
     }
 }
 
-static int demo_handle_resources(lib_mcp_ctx_t *ctx, const demo_opts_t *opts,
-                                 char *errbuf, size_t errlen)
+static int demo_handle_resources(lib_mcp_ctx_t *ctx, const demo_opts_t *opts)
 {
     if (opts->list_resources && !g_stop_requested) {
         lib_mcp_resource_t *resources = NULL;
         size_t res_count = 0;
         int64_t t_start = lib_mono_ms();
-        lib_mcp_err_t rrc = lib_mcp_resources(ctx, &resources, &res_count, errbuf, errlen);
+        lib_mcp_err_t rrc = lib_mcp_resources(ctx, &resources, &res_count);
         int64_t elapsed = lib_mono_ms() - t_start;
 
         if (rrc == LIB_MCP_OK) {
@@ -275,11 +274,11 @@ static int demo_handle_resources(lib_mcp_ctx_t *ctx, const demo_opts_t *opts,
             }
             lib_mcp_free_resources(resources, res_count);
         } else if (rrc == LIB_MCP_ERR_RPC) {
-            fprintf(stderr, "[WARN] resources/list not supported or rejected (%s): %s\n",
-                    lib_mcp_strerror(rrc), errbuf);
+            fprintf(stderr, "[WARN] resources/list not supported or rejected (%s)\n",
+                    lib_mcp_strerror(rrc));
         } else {
-            fprintf(stderr, "[ERROR] lib_mcp_resources failed (%s): %s\n",
-                    lib_mcp_strerror(rrc), errbuf);
+            fprintf(stderr, "[ERROR] lib_mcp_resources failed (%s)\n",
+                    lib_mcp_strerror(rrc));
             return 1;
         }
     }
@@ -288,13 +287,12 @@ static int demo_handle_resources(lib_mcp_ctx_t *ctx, const demo_opts_t *opts,
         lib_mcp_res_t rdata;
         memset(&rdata, 0, sizeof(rdata));
         int64_t t_start = lib_mono_ms();
-        lib_mcp_err_t rrc = lib_mcp_read_resource(ctx, opts->resource_uri, &rdata,
-                                                  errbuf, errlen);
+        lib_mcp_err_t rrc = lib_mcp_read_resource(ctx, opts->resource_uri, &rdata);
         int64_t elapsed = lib_mono_ms() - t_start;
 
         if (lib_unlikely(rrc != LIB_MCP_OK)) {
-            fprintf(stderr, "[ERROR] lib_mcp_read_resource('%s') failed (%s): %s\n",
-                    opts->resource_uri, lib_mcp_strerror(rrc), errbuf);
+            fprintf(stderr, "[ERROR] lib_mcp_read_resource('%s') failed (%s)\n",
+                    opts->resource_uri, lib_mcp_strerror(rrc));
             lib_mcp_free_res(&rdata);
             return 1;
         }
@@ -305,14 +303,13 @@ static int demo_handle_resources(lib_mcp_ctx_t *ctx, const demo_opts_t *opts,
     return 0;
 }
 
-static int demo_handle_prompts(lib_mcp_ctx_t *ctx, const demo_opts_t *opts,
-                               char *errbuf, size_t errlen)
+static int demo_handle_prompts(lib_mcp_ctx_t *ctx, const demo_opts_t *opts)
 {
     if (opts->list_prompts && !g_stop_requested) {
         lib_mcp_prompt_t *prompts = NULL;
         size_t prompt_count = 0;
         int64_t t_start = lib_mono_ms();
-        lib_mcp_err_t prc = lib_mcp_prompts(ctx, &prompts, &prompt_count, errbuf, errlen);
+        lib_mcp_err_t prc = lib_mcp_prompts(ctx, &prompts, &prompt_count);
         int64_t elapsed = lib_mono_ms() - t_start;
 
         if (prc == LIB_MCP_OK) {
@@ -327,11 +324,11 @@ static int demo_handle_prompts(lib_mcp_ctx_t *ctx, const demo_opts_t *opts,
             }
             lib_mcp_free_prompts(prompts, prompt_count);
         } else if (prc == LIB_MCP_ERR_RPC) {
-            fprintf(stderr, "[WARN] prompts/list not supported or rejected (%s): %s\n",
-                    lib_mcp_strerror(prc), errbuf);
+            fprintf(stderr, "[WARN] prompts/list not supported or rejected (%s)\n",
+                    lib_mcp_strerror(prc));
         } else {
-            fprintf(stderr, "[ERROR] lib_mcp_prompts failed (%s): %s\n",
-                    lib_mcp_strerror(prc), errbuf);
+            fprintf(stderr, "[ERROR] lib_mcp_prompts failed (%s)\n",
+                    lib_mcp_strerror(prc));
             return 1;
         }
     }
@@ -341,12 +338,12 @@ static int demo_handle_prompts(lib_mcp_ctx_t *ctx, const demo_opts_t *opts,
         memset(&pres, 0, sizeof(pres));
         int64_t t_start = lib_mono_ms();
         lib_mcp_err_t prc = lib_mcp_get_prompt(ctx, opts->prompt_name, opts->prompt_args,
-                                               &pres, errbuf, errlen);
+                                               &pres);
         int64_t elapsed = lib_mono_ms() - t_start;
 
         if (lib_unlikely(prc != LIB_MCP_OK)) {
-            fprintf(stderr, "[ERROR] lib_mcp_get_prompt('%s') failed (%s): %s\n",
-                    opts->prompt_name, lib_mcp_strerror(prc), errbuf);
+            fprintf(stderr, "[ERROR] lib_mcp_get_prompt('%s') failed (%s)\n",
+                    opts->prompt_name, lib_mcp_strerror(prc));
             lib_mcp_free_res(&pres);
             return 1;
         }
@@ -384,7 +381,6 @@ int main(int argc, char **argv)
     cfg.timeout_ms = opts.timeout_ms;
     cfg.max_line_sz = opts.max_line;
 
-    char errbuf[256] = {0};
     int64_t t0 = lib_mono_ms();
 
     printf("[INFO] Spawning MCP stdio server: %s", cfg.cmd);
@@ -393,10 +389,9 @@ int main(int argc, char **argv)
     }
     printf("\n");
 
-    lib_mcp_ctx_t *ctx = lib_mcp_open(&cfg, errbuf, sizeof(errbuf));
+    lib_mcp_ctx_t *ctx = lib_mcp_open(&cfg);
     if (lib_unlikely(!ctx)) {
-        fprintf(stderr, "[ERROR] lib_mcp_open failed: %s\n",
-                errbuf[0] ? errbuf : "unknown error");
+        fprintf(stderr, "[ERROR] lib_mcp_open failed: %s\n", "unknown error");
         demo_free_opts(&opts);
         return 1;
     }
@@ -407,10 +402,10 @@ int main(int argc, char **argv)
     if (!g_stop_requested) {
         lib_mcp_tool_t *tools = NULL;
         size_t tool_count = 0;
-        lib_mcp_err_t trc = lib_mcp_tools(ctx, &tools, &tool_count, errbuf, sizeof(errbuf));
+        lib_mcp_err_t trc = lib_mcp_tools(ctx, &tools, &tool_count);
         if (lib_unlikely(trc != LIB_MCP_OK)) {
-            fprintf(stderr, "[ERROR] lib_mcp_tools failed (%s): %s\n",
-                    lib_mcp_strerror(trc), errbuf);
+            fprintf(stderr, "[ERROR] lib_mcp_tools failed (%s)\n",
+                    lib_mcp_strerror(trc));
             exit_code = 1;
         } else {
             printf("[INFO] Discovered %zu tool(s):\n", tool_count);
@@ -425,11 +420,11 @@ int main(int argc, char **argv)
     }
 
     if (exit_code == 0 && !g_stop_requested) {
-        exit_code = demo_handle_resources(ctx, &opts, errbuf, sizeof(errbuf));
+        exit_code = demo_handle_resources(ctx, &opts);
     }
 
     if (exit_code == 0 && !g_stop_requested) {
-        exit_code = demo_handle_prompts(ctx, &opts, errbuf, sizeof(errbuf));
+        exit_code = demo_handle_prompts(ctx, &opts);
     }
 
     if (exit_code == 0 && !opts.list_only && !g_stop_requested) {
@@ -438,12 +433,12 @@ int main(int argc, char **argv)
 
         int64_t call_start = lib_mono_ms();
         lib_mcp_err_t crc = lib_mcp_call(ctx, opts.tool_name, opts.args_json,
-                                         &res, errbuf, sizeof(errbuf));
+                                         &res);
         int64_t call_elapsed = lib_mono_ms() - call_start;
 
         if (lib_unlikely(crc != LIB_MCP_OK)) {
-            fprintf(stderr, "[ERROR] lib_mcp_call('%s') failed (%s): %s\n",
-                    opts.tool_name, lib_mcp_strerror(crc), errbuf);
+            fprintf(stderr, "[ERROR] lib_mcp_call('%s') failed (%s)\n",
+                    opts.tool_name, lib_mcp_strerror(crc));
             exit_code = 1;
         } else {
             demo_print_result("Tool", opts.tool_name, call_elapsed, &res);

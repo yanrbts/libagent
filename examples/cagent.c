@@ -2,7 +2,7 @@
  * Copyright (c) 2026 yanrbts
  *
  * Industrial-grade penetration-testing agent wired with lib_cfg, lib_error,
- * lib_http, lib_llm, lib_tool, lib_skill, lib_exec, lib_agent, and lib_loop.
+ * lib_http, lib_llm, lib_tool, lib_skill, lib_exec, lib_agent, lib_loop, and lib_mcp.
  */
 
 #include "lib_agent.h"
@@ -12,10 +12,12 @@
 #include "lib_http.h"
 #include "lib_llm.h"
 #include "lib_loop.h"
+#include "lib_mcp.h"
 #include "lib_skill.h"
 #include "lib_tool.h"
 #include "util.h"
 
+#include <errno.h>
 #include <getopt.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,31 +34,40 @@ typedef struct pentest_msg_item {
     size_t               tool_count;
 } pentest_msg_item_t;
 
+typedef struct pentest_mcp_call_ctx {
+    lib_mcp_ctx_t *mcp;
+    char          *tool_name;
+} pentest_mcp_call_ctx_t;
+
 /**
  * Runtime application context holding subsystem handles, configuration references,
  * conversation state, and execution results for a penetration-testing agent run.
  */
 typedef struct pentest_app_ctx {
-    lib_loop_t            *loop;          /* Event/execution loop scheduling agent steps and messages */
-    const lib_skill_reg_t *skills;        /* Borrowed skill registry associated with the loop (do not free directly) */
-    lib_http_ctx_t        *http;          /* HTTP client context used for outbound LLM requests */
-    lib_llm_ctx_t         *llm;           /* LLM client context managing chat completion calls */
-    lib_exec_ctx_t        *exec;          /* Sandbox command execution context with scope and resource limits */
-    lib_tool_reg_t        *tools;         /* Tool registry holding callable tools (such as sandbox_exec) */
+    lib_loop_t             *loop;          /* Event/execution loop scheduling agent steps and messages */
+    const lib_skill_reg_t  *skills;        /* Borrowed skill registry associated with the loop (do not free directly) */
+    lib_http_ctx_t         *http;          /* HTTP client context used for outbound LLM requests */
+    lib_llm_ctx_t          *llm;           /* LLM client context managing chat completion calls */
+    lib_exec_ctx_t         *exec;          /* Sandbox command execution context with scope and resource limits */
+    lib_tool_reg_t         *tools;         /* Tool registry holding callable tools (built-in + MCP) */
+    lib_mcp_ctx_t          *mcp;           /* MCP stdio client session connected to Kali sandbox */
+    lib_mcp_tool_t         *mcp_tools;     /* Remote MCP tool metadata array fetched via lib_mcp_tools */
+    size_t                  mcp_tool_cnt;  /* Number of elements in mcp_tools */
+    pentest_mcp_call_ctx_t *mcp_call_ctxs; /* Per-tool callback contexts passed as tool_ctx */
 
-    const char            *agent_name;    /* Logical name of this agent in the loop; non-NULL during run */
-    const char            *role_tag;      /* Role/skill tag injected into prompt/context; optional */
-    const char            *next_agent;    /* Downstream agent name for handoff messages; optional */
-    const char            *allowed_scope; /* Authorized target/scope string for prompts and scope checks */
+    const char             *agent_name;    /* Logical name of this agent in the loop; non-NULL during run */
+    const char             *role_tag;      /* Role/skill tag injected into prompt/context; optional */
+    const char             *next_agent;    /* Downstream agent name for handoff messages; optional */
+    const char             *allowed_scope; /* Authorized target/scope string for prompts and scope checks */
 
-    int                    task_loaded;   /* Non-zero once initial task and system/user prompts are seeded */
-    int                    finalized;     /* Non-zero once a final assistant response has been produced */
-    char                   target[256];   /* Normalized target string popped from the agent inbox */
-    pentest_msg_item_t     history[PENTEST_MAX_MSGS]; /* Ordered chat history (system, user, assistant, tool) */
-    size_t                 hist_cnt;      /* Number of active entries currently stored in history */
-    lib_llm_tool_call_t   *pending_calls; /* Heap array of tool calls awaiting execution in the current turn */
-    size_t                 pending_cnt;   /* Number of elements in pending_calls */
-    char                   final_report[8192]; /* Buffer storing the final summary/report text */
+    int                     task_loaded;   /* Non-zero once initial task and system/user prompts are seeded */
+    int                     finalized;     /* Non-zero once a final assistant response has been produced */
+    char                    target[256];   /* Normalized target string popped from the agent inbox */
+    pentest_msg_item_t      history[PENTEST_MAX_MSGS]; /* Ordered chat history (system, user, assistant, tool) */
+    size_t                  hist_cnt;      /* Number of active entries currently stored in history */
+    lib_llm_tool_call_t    *pending_calls; /* Heap array of tool calls awaiting execution in the current turn */
+    size_t                  pending_cnt;   /* Number of elements in pending_calls */
+    char                    final_report[8192]; /* Buffer storing the final summary/report text */
 } pentest_app_ctx_t;
 
 /**
@@ -356,18 +367,6 @@ static void pentest_reset_run_state(pentest_app_ctx_t *ctx)
 
 /**
  * LLM transport callback sending JSON POST requests via lib_http_ctx_t.
- *
- * @param[in]  io_ctx       Pointer to initialized lib_http_ctx_t.
- * @param[in]  url          Request endpoint URL.
- * @param[in]  api_key      Optional bearer token.
- * @param[in]  body_json    Serialized JSON request payload.
- * @param[in]  body_len     Byte length of body_json.
- * @param[in]  timeout_ms   Request timeout in milliseconds.
- * @param[in]  max_resp_sz  Maximum response size hint.
- * @param[out] out_body     Heap-allocated NUL-terminated response body.
- * @param[out] out_len      Byte length of *out_body.
- * @param[out] out_status   HTTP status code returned by server.
- * @return                  LIB_LLM_OK on success, or a mapped lib_llm_err_t code.
  */
 static lib_llm_err_t pentest_llm_post_cb(void          *io_ctx,
                                          const char    *url,
@@ -417,8 +416,8 @@ static lib_llm_err_t pentest_llm_post_cb(void          *io_ctx,
         copy = (char *)malloc(hres.body_len + 1u);
         if (lib_unlikely(copy == NULL)) {
             lib_http_free_res(&hres);
-            lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_NOMEM,
-                             "failed to copy LLM HTTP response");
+            lib_err_emit(LIB_ERR_DOM_LLM, LIB_ERR_NOMEM, errno, *out_status,
+                         "failed to copy LLM HTTP response");
             return LIB_LLM_ERR_MEM;
         }
         memcpy(copy, hres.body, hres.body_len);
@@ -472,9 +471,9 @@ static int pentest_consume_inbox_if_needed(pentest_app_ctx_t *ctx)
 
     (void)snprintf(sys_buf, sizeof(sys_buf),
                    "You are a disciplined penetration testing agent (%s). "
-                   "Authorized scope: %s. Use sandbox_exec for authorized commands, "
-                   "keep commands concise and targeted, and provide a structured "
-                   "summary when complete.",
+                   "Authorized scope: %s. Use sandbox_exec or registered Kali MCP "
+                   "tools for authorized commands, keep commands concise and "
+                   "targeted, and provide a structured summary when complete.",
                    skill_hint,
                    ctx->allowed_scope ? ctx->allowed_scope : "");
 
@@ -495,12 +494,6 @@ static int pentest_consume_inbox_if_needed(pentest_app_ctx_t *ctx)
 /**
  * Agent LLM turn callback advancing conversation state and capturing tool calls
  * or the final report.
- *
- * @param[in]  user_ctx    Pointer to pentest_app_ctx_t.
- * @param[in]  agent_name  Executing agent name.
- * @param[in]  step_idx    Current step index.
- * @param[out] out_kind    Next turn kind (tool execution or final output).
- * @return                 LIB_AGENT_OK on success, or a negative lib_agent_err_t code.
  */
 static lib_agent_err_t pentest_on_llm(void                  *user_ctx,
                                       const char            *agent_name,
@@ -609,13 +602,6 @@ static lib_agent_err_t pentest_on_llm(void                  *user_ctx,
 
 /**
  * Agent tool callback executing queued tool calls through lib_tool_reg_t.
- *
- * @param[in]  user_ctx    Pointer to pentest_app_ctx_t.
- * @param[in]  agent_name  Executing agent name.
- * @param[in]  step_idx    Current step index.
- * @param[out] out_calls   Number of tool calls executed in this turn.
- * @param[out] out_errors  Number of tool calls that errored.
- * @return                 LIB_AGENT_OK on success, or a negative lib_agent_err_t code.
  */
 static lib_agent_err_t pentest_on_tools(void       *user_ctx,
                                         const char *agent_name,
@@ -678,17 +664,13 @@ static lib_agent_err_t pentest_on_tools(void       *user_ctx,
 
 /**
  * Step telemetry callback logging agent transitions.
- *
- * @param[in] user_ctx    Unused context pointer.
- * @param[in] agent_name  Executing agent name.
- * @param[in] info        Step metrics snapshot.
- * @return                0 to continue loop execution.
  */
 static int pentest_on_step(void                        *user_ctx,
                            const char                  *agent_name,
                            const lib_agent_step_info_t *info)
 {
     (void)user_ctx;
+
     if (info != NULL) {
         (void)printf("[%s] step=%zu state=%s calls=%zu errs=%zu\n",
                      agent_name != NULL ? agent_name : "pentest_agent",
@@ -701,12 +683,185 @@ static int pentest_on_step(void                        *user_ctx,
 }
 
 /**
- * Tear down agent, loop, tool registry, sandbox executor, LLM, HTTP handles,
- * and configuration memory in reverse dependency order.
- *
- * @param[in,out] ctx    Application context owning subsystem handles (NULL-safe).
- * @param[in,out] agent  Agent handle to destroy (NULL-safe).
- * @param[in,out] cfg    Configuration structure to free (NULL-safe).
+ * Bridge callback invoking a remote MCP tool via lib_mcp and filling lib_tool_res_t.
+ */
+static lib_tool_err_t pentest_mcp_tool_cb(const lib_tool_call_t *call,
+                                          void                  *tool_ctx,
+                                          lib_tool_res_t        *out_res)
+{
+    pentest_mcp_call_ctx_t *mctx = (pentest_mcp_call_ctx_t *)tool_ctx;
+    lib_mcp_res_t           mres;
+    lib_mcp_err_t           mrc  = LIB_MCP_OK;
+    const char             *args = "{}";
+    const char             *body = "";
+    int                     oom  = 0;
+
+    if (lib_unlikely(mctx == NULL || mctx->mcp == NULL ||
+                     mctx->tool_name == NULL || out_res == NULL)) {
+        lib_err_emit_msg(LIB_ERR_DOM_TOOL, LIB_ERR_INVALID_ARG,
+                         "invalid arguments in pentest_mcp_tool_cb");
+        return LIB_TOOL_ERR_ARG;
+    }
+
+    if (call != NULL && call->args_json != NULL && call->args_json[0] != '\0') {
+        args = call->args_json;
+    }
+
+    memset(&mres, 0, sizeof(mres));
+    memset(out_res, 0, sizeof(*out_res));
+
+    mrc = lib_mcp_call(mctx->mcp, mctx->tool_name, args, &mres);
+    if (lib_unlikely(mrc != LIB_MCP_OK)) {
+        lib_mcp_free_res(&mres); /* 按 lib_mcp.h 中 mres 释放函数名核对 */
+        lib_err_emit_msg(LIB_ERR_DOM_TOOL, LIB_ERR_INTERNAL,
+                         "lib_mcp_call failed");
+        return LIB_TOOL_ERR_EXEC;
+    }
+
+    if (mres.text != NULL && mres.text[0] != '\0') {
+        body = mres.text;
+    } else if (mres.raw_json != NULL) {
+        body = mres.raw_json;
+    }
+
+    out_res->is_error = mres.is_error ? 1 : 0;
+    out_res->content  = lib_strdup_ex(body, &oom);
+    lib_mcp_free_res(&mres); /* 按 lib_mcp.h 中 mres 释放函数名核对 */
+
+    if (lib_unlikely(oom || out_res->content == NULL)) {
+        return LIB_TOOL_ERR_MEM;
+    }
+
+    return LIB_TOOL_OK;
+}
+
+/**
+ * Register discovered MCP tools into ctx->tools with optional config overrides.
+ */
+static int pentest_register_mcp_tools(pentest_app_ctx_t *ctx,
+                                      const lib_cfg_t   *cfg)
+{
+    size_t i   = 0u;
+    int    oom = 0;
+
+    if (ctx == NULL || ctx->tools == NULL || ctx->mcp == NULL ||
+        ctx->mcp_tools == NULL || ctx->mcp_tool_cnt == 0u) {
+        return 0;
+    }
+
+    ctx->mcp_call_ctxs = (pentest_mcp_call_ctx_t *)calloc(
+        ctx->mcp_tool_cnt, sizeof(*ctx->mcp_call_ctxs));
+    if (lib_unlikely(ctx->mcp_call_ctxs == NULL)) {
+        lib_err_emit_msg(LIB_ERR_DOM_TOOL, LIB_ERR_NOMEM,
+                         "failed to allocate MCP tool contexts");
+        return -1;
+    }
+
+    for (i = 0u; i < ctx->mcp_tool_cnt; i++) {
+        const lib_mcp_tool_t          *mt = &ctx->mcp_tools[i];
+        const lib_cfg_tool_override_t *ov = NULL;
+        lib_tool_spec_t                spec;
+
+        if (mt->name == NULL || mt->name[0] == '\0') {
+            continue;
+        }
+
+        ctx->mcp_call_ctxs[i].mcp       = ctx->mcp;
+        ctx->mcp_call_ctxs[i].tool_name = lib_strdup_ex(mt->name, &oom);
+        if (lib_unlikely(oom || ctx->mcp_call_ctxs[i].tool_name == NULL)) {
+            return -1;
+        }
+
+        memset(&spec, 0, sizeof(spec));
+        spec.name        = mt->name;
+        spec.desc        = (mt->description != NULL && mt->description[0] != '\0')
+                               ? mt->description
+                               : "Kali sandbox MCP tool";
+        spec.schema_json = (mt->schema_json != NULL && mt->schema_json[0] != '\0')
+                               ? mt->schema_json
+                               : "{\"type\":\"object\",\"properties\":{}}";
+        spec.tag         = "mcp";
+        spec.enabled     = 1;
+        spec.fn          = pentest_mcp_tool_cb;
+        spec.tool_ctx    = &ctx->mcp_call_ctxs[i];
+
+        ov = lib_cfg_find_tool_override(cfg, spec.name);
+        if (ov != NULL) {
+            if (ov->desc != NULL && ov->desc[0] != '\0') {
+                spec.desc = ov->desc;
+            }
+            if (ov->tag != NULL && ov->tag[0] != '\0') {
+                spec.tag = ov->tag;
+            }
+            if (ov->has_enabled) {
+                spec.enabled = ov->enabled;
+            }
+        }
+
+        if (lib_unlikely(lib_tool_add(ctx->tools, &spec) != LIB_TOOL_OK)) {
+            lib_err_emit_msg(LIB_ERR_DOM_TOOL, LIB_ERR_STATE,
+                             "failed to register MCP tool");
+            return -1;
+        }
+    }
+
+    return 0;
+}
+
+/**
+ * Register built-in tools and MCP tools into ctx->tools.
+ */
+static int pentest_register_tools(pentest_app_ctx_t *ctx,
+                                  const lib_cfg_t   *cfg)
+{
+    lib_tool_spec_t                tspec;
+    const lib_cfg_tool_override_t *ov = NULL;
+
+    if (ctx == NULL || ctx->tools == NULL || ctx->exec == NULL || cfg == NULL) {
+        return -1;
+    }
+
+    memset(&tspec, 0, sizeof(tspec));
+    tspec.name        = "sandbox_exec";
+    tspec.desc        = "Execute an authorized command inside the isolated Docker pentest sandbox";
+    tspec.schema_json =
+        "{"
+          "\"type\":\"object\","
+          "\"properties\":{"
+            "\"target\":{\"type\":\"string\",\"description\":\"Authorized primary target (IP, CIDR, hostname, or URL) within allowed scope\"},"
+            "\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional command argument list (preferred over raw cmd to avoid shell quoting issues), e.g. [\\\"nmap\\\",\\\"-sV\\\",\\\"<target>\\\"]\"},"
+            "\"cmd\":{\"type\":\"string\",\"description\":\"Shell command to run in sandbox when compound/pipe/redirection is needed\"}"
+          "},"
+          "\"required\":[\"target\"]"
+        "}";
+    tspec.tag         = "pentest";
+    tspec.enabled     = 1;
+    tspec.fn          = lib_exec_tool_sandbox_exec;
+    tspec.tool_ctx    = ctx->exec;
+
+    ov = lib_cfg_find_tool_override(cfg, tspec.name);
+    if (ov != NULL) {
+        if (ov->desc != NULL && ov->desc[0] != '\0') {
+            tspec.desc = ov->desc;
+        }
+        if (ov->tag != NULL && ov->tag[0] != '\0') {
+            tspec.tag = ov->tag;
+        }
+        if (ov->has_enabled) {
+            tspec.enabled = ov->enabled;
+        }
+    }
+
+    if (lib_unlikely(lib_tool_add(ctx->tools, &tspec) != LIB_TOOL_OK)) {
+        return -1;
+    }
+
+    return pentest_register_mcp_tools(ctx, cfg);
+}
+
+/**
+ * Tear down agent, loop, tool registry, MCP session, sandbox executor,
+ * LLM, HTTP handles, and configuration memory in reverse dependency order.
  */
 static void pentest_teardown(pentest_app_ctx_t *ctx,
                              lib_agent_t       *agent,
@@ -726,6 +881,23 @@ static void pentest_teardown(pentest_app_ctx_t *ctx,
             lib_tool_free(ctx->tools);
             ctx->tools = NULL;
         }
+        if (ctx->mcp_call_ctxs != NULL) {
+            size_t i = 0u;
+            for (i = 0u; i < ctx->mcp_tool_cnt; i++) {
+                free(ctx->mcp_call_ctxs[i].tool_name);
+            }
+            free(ctx->mcp_call_ctxs);
+            ctx->mcp_call_ctxs = NULL;
+        }
+        if (ctx->mcp_tools != NULL) {
+            lib_mcp_free_tools(ctx->mcp_tools, ctx->mcp_tool_cnt);
+            ctx->mcp_tools    = NULL;
+            ctx->mcp_tool_cnt = 0u;
+        }
+        if (ctx->mcp != NULL) {
+            lib_mcp_close(ctx->mcp);
+            ctx->mcp = NULL;
+        }
         if (ctx->exec != NULL) {
             lib_exec_free(ctx->exec);
             ctx->exec = NULL;
@@ -742,71 +914,6 @@ static void pentest_teardown(pentest_app_ctx_t *ctx,
     lib_cfg_free(cfg);
 }
 
-/**
- * Register built-in tools and apply any matching per-tool config overrides.
- *
- * @param[in,out] tools  Initialized tool registry.
- * @param[in]     exec   Sandbox executor context passed as tool_ctx.
- * @param[in]     cfg    Loaded configuration containing optional tool overrides.
- * @return               0 on success, -1 on failure.
- */
-static int pentest_register_tools(lib_tool_reg_t  *tools,
-                                  lib_exec_ctx_t  *exec,
-                                  const lib_cfg_t *cfg)
-{
-    lib_tool_spec_t                tspec;
-    const lib_cfg_tool_override_t *ov = NULL;
-
-    if (tools == NULL || exec == NULL || cfg == NULL) {
-        return -1;
-    }
-
-    memset(&tspec, 0, sizeof(tspec));
-    tspec.name        = "sandbox_exec";
-    tspec.desc        = "Execute an authorized command inside the isolated Docker pentest sandbox";
-    tspec.schema_json =
-    "{"
-      "\"type\":\"object\","
-      "\"properties\":{"
-        "\"target\":{\"type\":\"string\",\"description\":\"Authorized primary target (IP, CIDR, hostname, or URL) within allowed scope\"},"
-        "\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional command argument list (preferred over raw cmd to avoid shell quoting issues), e.g. [\\\"nmap\\\",\\\"-sV\\\",\\\"<target>\\\"]\"},"
-        "\"cmd\":{\"type\":\"string\",\"description\":\"Shell command to run in sandbox when compound/pipe/redirection is needed\"}"
-      "},"
-      "\"required\":[\"target\"]"
-    "}";
-
-    tspec.tag         = "pentest";
-    tspec.enabled     = 1;
-    tspec.fn          = lib_exec_tool_sandbox_exec;
-    tspec.tool_ctx    = exec;
-
-    ov = lib_cfg_find_tool_override(cfg, tspec.name);
-    if (ov != NULL) {
-        if (ov->desc != NULL && ov->desc[0] != '\0') {
-            tspec.desc = ov->desc;
-        }
-        if (ov->tag != NULL && ov->tag[0] != '\0') {
-            tspec.tag = ov->tag;
-        }
-        if (ov->has_enabled) {
-            tspec.enabled = ov->enabled;
-        }
-    }
-
-    if (lib_unlikely(lib_tool_add(tools, &tspec) != LIB_TOOL_OK)) {
-        return -1;
-    }
-    return 0;
-}
-
-/**
- * Program entry point parsing CLI options with getopt_long, loading JSON config,
- * and wiring HTTP, LLM, exec, tool registry, agent, and loop subsystems.
- *
- * @param[in] argc  Argument count.
- * @param[in] argv  Argument vector (-c <config.json> [target]).
- * @return          0 on successful loop completion, non-zero otherwise.
- */
 int main(int argc, char **argv)
 {
     static const struct option long_opts[] = {
@@ -860,24 +967,6 @@ int main(int argc, char **argv)
 
     lib_err_set_log_sink(pentest_err_sink, NULL);
 
-    char *const build_argv[] = {
-        "docker", "build",
-        "-f", "./Dockerfile",
-        "-t", "kali-slim:latest",
-        ".",
-        NULL
-    };
-    rc = lib_exec_argv(build_argv);
-
-    char *const run_argv[] = {
-        "docker", "run", "-d",
-        "--name", "kali-sandbox",
-        "kali-slim:latest",
-        "sleep", "infinity",
-        NULL
-    };
-    rc = lib_exec_argv(run_argv);
-
     crc = lib_cfg_init_defaults(&cfg);
     if (lib_unlikely(crc != LIB_CFG_OK)) {
         (void)fprintf(stderr, "error: failed to initialize default config (%d)\n", (int)crc);
@@ -905,6 +994,65 @@ int main(int argc, char **argv)
     ctx.next_agent    = cfg.next_agent;
     ctx.allowed_scope = cfg.exec.allowed_scope;
 
+    char *const inspect_argv[] = {
+        "docker", "inspect", "kali-sandbox", NULL
+    };
+    if (lib_exec_argv(inspect_argv) != 0) {
+        char *const build_argv[] = {
+            "docker", "build",
+            "-f", "./Dockerfile",
+            "-t", "kali-slim:latest",
+            ".",
+            NULL
+        };
+        if (lib_unlikely(lib_exec_argv(build_argv) != 0)) {
+            goto cleanup;
+        }
+
+        char *const run_argv[] = {
+            "docker", "run", "-d",
+            "--name", "kali-sandbox",
+            "kali-slim:latest",
+            "sleep", "infinity",
+            NULL
+        };
+        if (lib_unlikely(lib_exec_argv(run_argv) != 0)) {
+            goto cleanup;
+        }
+    }
+
+    char *const start_api_argv[] = {
+        "docker", "exec", "-d", "kali-sandbox",
+        "sh", "-c",
+        "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5000/ | grep -qE '^[2345]' || "
+        "exec kali-server-mcp --ip 127.0.0.1 --port 5000 >/tmp/kali-mcp-api.log 2>&1",
+        NULL
+    };
+    if (lib_unlikely(lib_exec_argv(start_api_argv) != 0)) {
+        goto cleanup;
+    }
+
+    const char *mcp_argv[] = {
+        "docker", "exec", "-i", "kali-sandbox",
+        "mcp-server", "--server", "http://127.0.0.1:5000", "--timeout", "300",
+        NULL
+    };
+    lib_mcp_cfg_t mcfg = {
+        .cmd         = "docker",
+        .argv        = mcp_argv,
+        .envp        = NULL,
+        .timeout_ms  = 310000,
+        .max_line_sz = 4u * 1024u * 1024u,
+    };
+    ctx.mcp = lib_mcp_open(&mcfg);
+    if (lib_unlikely(ctx.mcp == NULL)) {
+        goto cleanup;
+    }
+
+    if (lib_unlikely(lib_mcp_tools(ctx.mcp, &ctx.mcp_tools, &ctx.mcp_tool_cnt) != 0)) {
+        goto cleanup;
+    }
+
     ctx.http = lib_http_open(&cfg.http);
     if (lib_unlikely(ctx.http == NULL)) {
         goto cleanup;
@@ -926,9 +1074,11 @@ int main(int argc, char **argv)
     if (lib_unlikely(ctx.tools == NULL)) {
         goto cleanup;
     }
-    if (lib_unlikely(pentest_register_tools(ctx.tools, ctx.exec, &cfg) != 0)) {
+    if (lib_unlikely(pentest_register_tools(&ctx, &cfg) != 0)) {
         goto cleanup;
     }
+
+    printf("tools registered: %zu (MCP=%zu)\n", lib_tool_count(ctx.tools), ctx.mcp_tool_cnt);
 
     cfg.loop.shared_ctx = &ctx;
     cfg.loop.user_ctx   = &ctx;

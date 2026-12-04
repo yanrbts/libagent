@@ -12,6 +12,10 @@ RUN apt-get update \
         iproute2 \
         iputils-ping \
         jq \
+        dirb \
+        gobuster \
+        nikto \
+        mcp-kali-server \
         sqlmap \
         netcat-openbsd \
         nmap \

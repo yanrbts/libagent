@@ -156,7 +156,6 @@ static int run_mock_server(void)
 
 static void test_invalid_inputs_and_cleanup(void)
 {
-    char errbuf[128] = {0};
     lib_mcp_tool_t *tools = NULL;
     size_t count = 0;
     lib_mcp_res_t res;
@@ -166,17 +165,16 @@ static void test_invalid_inputs_and_cleanup(void)
     lib_mcp_free_tools(NULL, 0);
     lib_mcp_free_res(NULL);
 
-    TEST_ASSERT_NULL(lib_mcp_open(NULL, errbuf, sizeof(errbuf)));
-    TEST_ASSERT_TRUE(errbuf[0] != '\0');
+    TEST_ASSERT_NULL(lib_mcp_open(NULL));
 
     lib_mcp_cfg_t bad_cfg;
     memset(&bad_cfg, 0, sizeof(bad_cfg));
-    TEST_ASSERT_NULL(lib_mcp_open(&bad_cfg, errbuf, sizeof(errbuf)));
+    TEST_ASSERT_NULL(lib_mcp_open(&bad_cfg));
 
     TEST_ASSERT_EQUAL_INT(LIB_MCP_ERR_ARG,
-                          lib_mcp_tools(NULL, &tools, &count, errbuf, sizeof(errbuf)));
+                          lib_mcp_tools(NULL, &tools, &count));
     TEST_ASSERT_EQUAL_INT(LIB_MCP_ERR_ARG,
-                          lib_mcp_call(NULL, "echo", "{}", &res, errbuf, sizeof(errbuf)));
+                          lib_mcp_call(NULL, "echo", "{}", &res));
 
     TEST_ASSERT_EQUAL_STRING("ok", lib_mcp_strerror(LIB_MCP_OK));
     TEST_ASSERT_EQUAL_STRING("protocol error", lib_mcp_strerror(LIB_MCP_ERR_PROTO));
@@ -184,7 +182,6 @@ static void test_invalid_inputs_and_cleanup(void)
 
 static void test_mcp_protocol_flow(void)
 {
-    char errbuf[256] = {0};
     const char *argv[] = { g_self_bin, "--mock-server", NULL };
 
     lib_mcp_cfg_t cfg;
@@ -193,12 +190,12 @@ static void test_mcp_protocol_flow(void)
     cfg.argv = argv;
     cfg.timeout_ms = 1500;
 
-    lib_mcp_ctx_t *ctx = lib_mcp_open(&cfg, errbuf, sizeof(errbuf));
+    lib_mcp_ctx_t *ctx = lib_mcp_open(&cfg);
     TEST_ASSERT_NOT_NULL(ctx);
 
     lib_mcp_tool_t *tools = NULL;
     size_t count = 0;
-    lib_mcp_err_t rc = lib_mcp_tools(ctx, &tools, &count, errbuf, sizeof(errbuf));
+    lib_mcp_err_t rc = lib_mcp_tools(ctx, &tools, &count);
     TEST_ASSERT_EQUAL_INT(LIB_MCP_OK, rc);
     TEST_ASSERT_EQUAL_UINT64(3u, (uint64_t)count);
     TEST_ASSERT_EQUAL_STRING("echo", tools[0].name);
@@ -207,7 +204,7 @@ static void test_mcp_protocol_flow(void)
     lib_mcp_free_tools(tools, count);
 
     lib_mcp_res_t res;
-    rc = lib_mcp_call(ctx, "echo", "{\"msg\":\"hi\"}", &res, errbuf, sizeof(errbuf));
+    rc = lib_mcp_call(ctx, "echo", "{\"msg\":\"hi\"}", &res);
     TEST_ASSERT_EQUAL_INT(LIB_MCP_OK, rc);
     TEST_ASSERT_EQUAL_INT(0, res.is_error);
     TEST_ASSERT_NOT_NULL(res.text);
@@ -215,7 +212,7 @@ static void test_mcp_protocol_flow(void)
     TEST_ASSERT_NOT_NULL(res.raw_json);
     lib_mcp_free_res(&res);
 
-    rc = lib_mcp_call(ctx, "fail_tool", "{}", &res, errbuf, sizeof(errbuf));
+    rc = lib_mcp_call(ctx, "fail_tool", "{}", &res);
     TEST_ASSERT_EQUAL_INT(LIB_MCP_OK, rc);
     TEST_ASSERT_EQUAL_INT(1, res.is_error);
     TEST_ASSERT_NOT_NULL(res.text);
@@ -224,10 +221,10 @@ static void test_mcp_protocol_flow(void)
 
     cfg.timeout_ms = 200;
     lib_mcp_close(ctx);
-    ctx = lib_mcp_open(&cfg, errbuf, sizeof(errbuf));
+    ctx = lib_mcp_open(&cfg);
     TEST_ASSERT_NOT_NULL(ctx);
 
-    rc = lib_mcp_call(ctx, "slow_tool", "{}", &res, errbuf, sizeof(errbuf));
+    rc = lib_mcp_call(ctx, "slow_tool", "{}", &res);
     TEST_ASSERT_EQUAL_INT(LIB_MCP_ERR_TIMEOUT, rc);
     lib_mcp_free_res(&res);
 
@@ -249,20 +246,19 @@ static void test_real_mcp_server(void)
     cfg.argv = argv;
     cfg.timeout_ms = 20000;
 
-    char errbuf[256] = {0};
-    lib_mcp_ctx_t *ctx = lib_mcp_open(&cfg, errbuf, sizeof(errbuf));
+    lib_mcp_ctx_t *ctx = lib_mcp_open(&cfg);
     TEST_ASSERT_NOT_NULL(ctx);
 
     lib_mcp_tool_t *tools = NULL;
     size_t count = 0;
-    lib_mcp_err_t rc = lib_mcp_tools(ctx, &tools, &count, errbuf, sizeof(errbuf));
+    lib_mcp_err_t rc = lib_mcp_tools(ctx, &tools, &count);
     TEST_ASSERT_EQUAL_INT(LIB_MCP_OK, rc);
     TEST_ASSERT_TRUE(count > 0u);
     lib_mcp_free_tools(tools, count);
 
     lib_mcp_res_t res;
     rc = lib_mcp_call(ctx, "echo", "{\"message\":\"hello from lib_mcp\"}",
-                      &res, errbuf, sizeof(errbuf));
+                      &res);
     TEST_ASSERT_EQUAL_INT(LIB_MCP_OK, rc);
     TEST_ASSERT_EQUAL_INT(0, res.is_error);
     TEST_ASSERT_NOT_NULL(res.raw_json);
