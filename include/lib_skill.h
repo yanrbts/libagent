@@ -36,6 +36,14 @@ typedef struct lib_skill_spec {
     int         enabled;     /* Non-zero if enabled by default, zero if disabled */
 } lib_skill_spec_t;
 
+typedef struct lib_skill_cfg {
+    int     enabled;     /* Non-zero to enable skill loading/usage */
+    char   *dir;         /* Directory path containing skill definitions */
+    char  **active;      /* Heap array of active skill names */
+    size_t  active_cnt;  /* Number of entries in active */
+    int     auto_inject; /* Non-zero to auto-inject active skill prompts */
+} lib_skill_cfg_t;
+
 /**
  * Read-only view of a registered skill entry.
  */

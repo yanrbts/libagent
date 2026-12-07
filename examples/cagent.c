@@ -45,7 +45,7 @@ typedef struct pentest_mcp_call_ctx {
  */
 typedef struct pentest_app_ctx {
     lib_loop_t             *loop;          /* Event/execution loop scheduling agent steps and messages */
-    const lib_skill_reg_t  *skills;        /* Borrowed skill registry associated with the loop (do not free directly) */
+    lib_skill_reg_t        *skills;        /* Borrowed skill registry associated with the loop (do not free directly) */
     lib_http_ctx_t         *http;          /* HTTP client context used for outbound LLM requests */
     lib_llm_ctx_t          *llm;           /* LLM client context managing chat completion calls */
     lib_exec_ctx_t         *exec;          /* Sandbox command execution context with scope and resource limits */
@@ -82,6 +82,7 @@ static void pentest_print_usage(const char *prog_name)
                            : "cagent";
     (void)printf("Usage: %s [-c <config.json>] [target]\n"
                  "  -c, --config <path>  Path to JSON configuration file\n"
+                 "  -t, --target <target>  Target for the penetration test\n"
                  "  -h, --help           Show this help message\n",
                  name);
 }
@@ -709,7 +710,7 @@ static lib_tool_err_t pentest_mcp_tool_cb(const lib_tool_call_t *call,
 
     memset(&mres, 0, sizeof(mres));
     memset(out_res, 0, sizeof(*out_res));
-
+    
     mrc = lib_mcp_call(mctx->mcp, mctx->tool_name, args, &mres);
     if (lib_unlikely(mrc != LIB_MCP_OK)) {
         lib_mcp_free_res(&mres); /* 按 lib_mcp.h 中 mres 释放函数名核对 */
@@ -814,47 +815,47 @@ static int pentest_register_mcp_tools(pentest_app_ctx_t *ctx,
 static int pentest_register_tools(pentest_app_ctx_t *ctx,
                                   const lib_cfg_t   *cfg)
 {
-    lib_tool_spec_t                tspec;
-    const lib_cfg_tool_override_t *ov = NULL;
+    // lib_tool_spec_t                tspec;
+    // const lib_cfg_tool_override_t *ov = NULL;
 
-    if (ctx == NULL || ctx->tools == NULL || ctx->exec == NULL || cfg == NULL) {
-        return -1;
-    }
+    // if (ctx == NULL || ctx->tools == NULL || ctx->exec == NULL || cfg == NULL) {
+    //     return -1;
+    // }
 
-    memset(&tspec, 0, sizeof(tspec));
-    tspec.name        = "sandbox_exec";
-    tspec.desc        = "Execute an authorized command inside the isolated Docker pentest sandbox";
-    tspec.schema_json =
-        "{"
-          "\"type\":\"object\","
-          "\"properties\":{"
-            "\"target\":{\"type\":\"string\",\"description\":\"Authorized primary target (IP, CIDR, hostname, or URL) within allowed scope\"},"
-            "\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional command argument list (preferred over raw cmd to avoid shell quoting issues), e.g. [\\\"nmap\\\",\\\"-sV\\\",\\\"<target>\\\"]\"},"
-            "\"cmd\":{\"type\":\"string\",\"description\":\"Shell command to run in sandbox when compound/pipe/redirection is needed\"}"
-          "},"
-          "\"required\":[\"target\"]"
-        "}";
-    tspec.tag         = "pentest";
-    tspec.enabled     = 1;
-    tspec.fn          = lib_exec_tool_sandbox_exec;
-    tspec.tool_ctx    = ctx->exec;
+    // memset(&tspec, 0, sizeof(tspec));
+    // tspec.name        = "sandbox_exec";
+    // tspec.desc        = "Execute an authorized command inside the isolated Docker pentest sandbox";
+    // tspec.schema_json =
+    //     "{"
+    //       "\"type\":\"object\","
+    //       "\"properties\":{"
+    //         "\"target\":{\"type\":\"string\",\"description\":\"Authorized primary target (IP, CIDR, hostname, or URL) within allowed scope\"},"
+    //         "\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional command argument list (preferred over raw cmd to avoid shell quoting issues), e.g. [\\\"nmap\\\",\\\"-sV\\\",\\\"<target>\\\"]\"},"
+    //         "\"cmd\":{\"type\":\"string\",\"description\":\"Shell command to run in sandbox when compound/pipe/redirection is needed\"}"
+    //       "},"
+    //       "\"required\":[\"target\"]"
+    //     "}";
+    // tspec.tag         = "pentest";
+    // tspec.enabled     = 1;
+    // tspec.fn          = lib_exec_tool_sandbox_exec;
+    // tspec.tool_ctx    = ctx->exec;
 
-    ov = lib_cfg_find_tool_override(cfg, tspec.name);
-    if (ov != NULL) {
-        if (ov->desc != NULL && ov->desc[0] != '\0') {
-            tspec.desc = ov->desc;
-        }
-        if (ov->tag != NULL && ov->tag[0] != '\0') {
-            tspec.tag = ov->tag;
-        }
-        if (ov->has_enabled) {
-            tspec.enabled = ov->enabled;
-        }
-    }
+    // ov = lib_cfg_find_tool_override(cfg, tspec.name);
+    // if (ov != NULL) {
+    //     if (ov->desc != NULL && ov->desc[0] != '\0') {
+    //         tspec.desc = ov->desc;
+    //     }
+    //     if (ov->tag != NULL && ov->tag[0] != '\0') {
+    //         tspec.tag = ov->tag;
+    //     }
+    //     if (ov->has_enabled) {
+    //         tspec.enabled = ov->enabled;
+    //     }
+    // }
 
-    if (lib_unlikely(lib_tool_add(ctx->tools, &tspec) != LIB_TOOL_OK)) {
-        return -1;
-    }
+    // if (lib_unlikely(lib_tool_add(ctx->tools, &tspec) != LIB_TOOL_OK)) {
+    //     return -1;
+    // }
 
     return pentest_register_mcp_tools(ctx, cfg);
 }
@@ -875,7 +876,6 @@ static void pentest_teardown(pentest_app_ctx_t *ctx,
         if (ctx->loop != NULL) {
             lib_loop_free(ctx->loop);
             ctx->loop   = NULL;
-            ctx->skills = NULL;
         }
         if (ctx->tools != NULL) {
             lib_tool_free(ctx->tools);
@@ -910,76 +910,272 @@ static void pentest_teardown(pentest_app_ctx_t *ctx,
             lib_http_close(ctx->http);
             ctx->http = NULL;
         }
+        if (ctx->skills != NULL) {
+            lib_skill_free(ctx->skills);
+            ctx->skills = NULL;
+        }
     }
     lib_cfg_free(cfg);
 }
 
-int main(int argc, char **argv)
+/**
+ * Ensure the Kali sandbox container is running and its local HTTP MCP API
+ * listener on 127.0.0.1:5000 is started.
+ *
+ * @return 0 on success, or -1 on command execution failure.
+ */
+static int pentest_sandbox_ready(void)
+{
+    /**
+     * Check if the "kali-sandbox" container is running. 
+     * If not, build the "kali-slim" image and start the container.
+     */
+    char *const inspect_argv[] = {
+        "docker", "inspect", "--format", "{{.State.Running}}", "kali-sandbox", NULL
+    };
+    if (lib_exec_argv(inspect_argv) != 0) {
+        char *const build_argv[] = {
+            "docker", "build",
+            "-f", "./Dockerfile",
+            "-t", "kali-slim:latest",
+            ".",
+            NULL
+        };
+        if (lib_unlikely(lib_exec_argv(build_argv) != 0)) {
+            lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_INTERNAL,
+                             "failed to build kali-slim image");
+            return -1;
+        }
+
+        char *const run_argv[] = {
+            "docker", "run", "-d",
+            "--name", "kali-sandbox",
+            "kali-slim:latest",
+            "sleep", "infinity",
+            NULL
+        };
+        if (lib_unlikely(lib_exec_argv(run_argv) != 0)) {
+            lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_INTERNAL,
+                             "failed to start kali-sandbox container");
+            return -1;
+        }
+    }
+
+    /**
+     * Check if the MCP API is running inside the "kali-sandbox" container.
+     * If not, start the "kali-server-mcp" process in the background.
+     * The command uses curl to check the HTTP status code of the MCP API endpoint.
+     */
+    char *const start_api_argv[] = {
+        "docker", "exec", "-d", "kali-sandbox",
+        "sh", "-c",
+        "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5000/ | grep -qE '^[2345]' || "
+        "exec kali-server-mcp --ip 127.0.0.1 --port 5000 >/tmp/kali-mcp-api.log 2>&1",
+        NULL
+    };
+    if (lib_unlikely(lib_exec_argv(start_api_argv) != 0)) {
+        lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_INTERNAL,
+                         "failed to ensure kali-server-mcp API is running");
+        return -1;
+    }
+
+    return 0;
+}
+
+/**
+ * Open the stdio MCP client bridged into the Kali sandbox container and fetch
+ * its advertised tool list into the application context.
+ *
+ * @param[in,out] ctx Application context receiving mcp handle and tool list.
+ * @return            0 on success, or -1 on failure.
+ */
+static int pentest_open_mcp(pentest_app_ctx_t *ctx)
+{
+    static const char *const mcp_argv[] = {
+        "docker", "exec", "-i", "kali-sandbox",
+        "mcp-server", "--server", "http://127.0.0.1:5000", "--timeout", "300",
+        NULL
+    };
+    lib_mcp_cfg_t mcfg;
+
+    if (lib_unlikely(ctx == NULL)) {
+        return -1;
+    }
+
+    memset(&mcfg, 0, sizeof(mcfg));
+    mcfg.cmd         = "docker";
+    mcfg.argv        = mcp_argv;
+    mcfg.envp        = NULL;
+    mcfg.timeout_ms  = 310000;
+    mcfg.max_line_sz = 4u * 1024u * 1024u;
+
+    ctx->mcp = lib_mcp_open(&mcfg);
+    if (lib_unlikely(ctx->mcp == NULL)) {
+        return -1;
+    }
+
+    /**
+     * Fetch the list of available tools from the MCP server and store them in ctx->mcp_tools.
+     */
+    if (lib_unlikely(lib_mcp_tools(ctx->mcp, &ctx->mcp_tools, &ctx->mcp_tool_cnt) != LIB_MCP_OK)) {
+        return -1;
+    }
+
+    return 0;
+}
+
+int pentest_init_skills(const lib_skill_cfg_t *scfg, lib_skill_reg_t **out_reg)
+{
+    (void)scfg;
+
+    lib_skill_reg_t *reg = NULL;
+
+    if (lib_unlikely(out_reg == NULL)) {
+        return -1;
+    }
+
+    reg = lib_skill_new();
+    if (lib_unlikely(reg == NULL)) {
+        return -1;
+    }
+
+    /* 1. Register built-in skills via lib_skill_add() */
+    /* 2. If scfg != NULL && scfg->enabled: load from scfg->dir (if set)
+     *    and apply scfg->active via lib_skill_set_enabled() */
+
+    *out_reg = reg;
+    return 0;
+}
+
+/**
+ * Parse CLI flags (-c/--config, -t/--target, -h/--help) and optional positional target.
+ *
+ * @param[in]  argc      Argument count.
+ * @param[in]  argv      Argument vector.
+ * @param[out] cfg_path  Config file path when -c/--config is passed.
+ * @param[out] target    Target string when -t/--target or positional arg is passed.
+ * @param[out] help_out  Set to 1 when -h/--help is requested.
+ * @return               0 on valid parse, or -1 on invalid option/argument.
+ */
+static int pentest_parse_args(int           argc,
+                              char        **argv,
+                              const char  **cfg_path,
+                              const char  **target,
+                              int          *help_out)
 {
     static const struct option long_opts[] = {
         { "config", required_argument, NULL, 'c' },
+        { "target", required_argument, NULL, 't' },
         { "help",   no_argument,       NULL, 'h' },
         { NULL,     0,                 NULL, 0   }
     };
+    const char *opt_target = NULL;
+    int         opt        = 0;
 
-    pentest_app_ctx_t ctx;
-    lib_cfg_t         cfg;
-    lib_agent_t      *agent    = NULL;
-    lib_agent_ops_t   aops;
-    lib_loop_ops_t    loop_ops;
-    lib_cfg_err_t     crc      = LIB_CFG_OK;
-    lib_loop_err_t    lrc      = LIB_LOOP_OK;
-    const char       *cfg_path = NULL;
-    const char       *target   = NULL;
-    int               opt      = 0;
-    int               cfg_init = 0;
-    int               rc       = 1;
+    if (lib_unlikely(argv == NULL || cfg_path == NULL ||
+                     target == NULL || help_out == NULL)) {
+        return -1;
+    }
 
-    memset(&ctx, 0, sizeof(ctx));
-    memset(&cfg, 0, sizeof(cfg));
-    memset(&aops, 0, sizeof(aops));
-    memset(&loop_ops, 0, sizeof(loop_ops));
+    *cfg_path = NULL;
+    *target   = NULL;
+    *help_out = 0;
 
     opterr = 0;
-    while ((opt = getopt_long(argc, argv, "c:h", long_opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "c:t:h", long_opts, NULL)) != -1) {
         switch (opt) {
         case 'c':
             if (optarg == NULL || optarg[0] == '\0') {
                 (void)fprintf(stderr, "error: option '-c' requires a non-empty path\n");
                 pentest_print_usage(argv[0]);
-                return 1;
+                return -1;
             }
-            cfg_path = optarg;
+            *cfg_path = optarg;
+            break;
+        case 't':
+            if (optarg == NULL || optarg[0] == '\0') {
+                (void)fprintf(stderr, "error: option '-t' requires a non-empty target\n");
+                pentest_print_usage(argv[0]);
+                return -1;
+            }
+            opt_target = optarg;
             break;
         case 'h':
-            pentest_print_usage(argv[0]);
+            *help_out = 1;
             return 0;
+        case '?':
         default:
-            (void)fprintf(stderr, "error: invalid or unknown option\n");
+            if (optopt != 0) {
+                (void)fprintf(stderr, "error: invalid option or missing argument for '-%c'\n",
+                              optopt);
+            } else {
+                (void)fprintf(stderr, "error: invalid or unknown option\n");
+            }
             pentest_print_usage(argv[0]);
-            return 1;
+            return -1;
         }
     }
 
-    if (optind < argc && argv[optind] != NULL && argv[optind][0] != '\0') {
-        target = argv[optind];
+    if (optind < argc && argv[optind] != NULL) {
+        if (argv[optind][0] == '\0') {
+            (void)fprintf(stderr, "error: positional target must not be empty\n");
+            pentest_print_usage(argv[0]);
+            return -1;
+        }
+        *target = argv[optind];
+    } else if (opt_target != NULL) {
+        *target = opt_target;
+    }
+
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    
+
+    pentest_app_ctx_t ctx;
+    lib_cfg_t         cfg;
+    lib_mcp_cfg_t     mcfg;
+    lib_agent_t      *agent         = NULL;
+    lib_agent_ops_t   aops;
+    lib_loop_ops_t    loop_ops;
+    lib_cfg_err_t     crc           = LIB_CFG_OK;
+    lib_loop_err_t    lrc           = LIB_LOOP_OK;
+    const char       *cfg_path      = NULL;
+    const char       *target        = NULL;
+    int               help_req      = 0;
+    int               rc            = 1;
+
+    memset(&ctx, 0, sizeof(ctx));
+    memset(&cfg, 0, sizeof(cfg));
+    memset(&mcfg, 0, sizeof(mcfg));
+    memset(&aops, 0, sizeof(aops));
+    memset(&loop_ops, 0, sizeof(loop_ops));
+
+    if (pentest_parse_args(argc, argv, &cfg_path, &target, &help_req) != 0) {
+        return 1;
+    }
+    if (help_req) {
+        pentest_print_usage(argv[0]);
+        return 0;
     }
 
     lib_err_set_log_sink(pentest_err_sink, NULL);
 
-    crc = lib_cfg_init_defaults(&cfg);
-    if (lib_unlikely(crc != LIB_CFG_OK)) {
-        (void)fprintf(stderr, "error: failed to initialize default config (%d)\n", (int)crc);
-        return 1;
-    }
-    cfg_init = 1;
-
-    if (cfg_path != NULL) {
+    if (lib_likely(cfg_path != NULL)) {
         crc = lib_cfg_load_file(cfg_path, &cfg);
         if (lib_unlikely(crc != LIB_CFG_OK)) {
             (void)fprintf(stderr, "error: failed to load config '%s' (%d)\n",
                           cfg_path, (int)crc);
-            goto cleanup;
+            return 1;
+        }
+    } else {
+        crc = lib_cfg_init_defaults(&cfg);
+        if (lib_unlikely(crc != LIB_CFG_OK)) {
+            (void)fprintf(stderr, "error: failed to initialize default config (%d)\n",
+                          (int)crc);
+            return 1;
         }
     }
 
@@ -994,62 +1190,17 @@ int main(int argc, char **argv)
     ctx.next_agent    = cfg.next_agent;
     ctx.allowed_scope = cfg.exec.allowed_scope;
 
-    char *const inspect_argv[] = {
-        "docker", "inspect", "kali-sandbox", NULL
-    };
-    if (lib_exec_argv(inspect_argv) != 0) {
-        char *const build_argv[] = {
-            "docker", "build",
-            "-f", "./Dockerfile",
-            "-t", "kali-slim:latest",
-            ".",
-            NULL
-        };
-        if (lib_unlikely(lib_exec_argv(build_argv) != 0)) {
-            goto cleanup;
-        }
-
-        char *const run_argv[] = {
-            "docker", "run", "-d",
-            "--name", "kali-sandbox",
-            "kali-slim:latest",
-            "sleep", "infinity",
-            NULL
-        };
-        if (lib_unlikely(lib_exec_argv(run_argv) != 0)) {
-            goto cleanup;
-        }
-    }
-
-    char *const start_api_argv[] = {
-        "docker", "exec", "-d", "kali-sandbox",
-        "sh", "-c",
-        "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5000/ | grep -qE '^[2345]' || "
-        "exec kali-server-mcp --ip 127.0.0.1 --port 5000 >/tmp/kali-mcp-api.log 2>&1",
-        NULL
-    };
-    if (lib_unlikely(lib_exec_argv(start_api_argv) != 0)) {
+    /* Ensure the Kali sandbox container and 
+     * local 127.0.0.1:5000 HTTP MCP API are running */
+    if (lib_unlikely(pentest_sandbox_ready() != 0)) {
         goto cleanup;
     }
 
-    const char *mcp_argv[] = {
-        "docker", "exec", "-i", "kali-sandbox",
-        "mcp-server", "--server", "http://127.0.0.1:5000", "--timeout", "300",
-        NULL
-    };
-    lib_mcp_cfg_t mcfg = {
-        .cmd         = "docker",
-        .argv        = mcp_argv,
-        .envp        = NULL,
-        .timeout_ms  = 310000,
-        .max_line_sz = 4u * 1024u * 1024u,
-    };
-    ctx.mcp = lib_mcp_open(&mcfg);
-    if (lib_unlikely(ctx.mcp == NULL)) {
-        goto cleanup;
-    }
-
-    if (lib_unlikely(lib_mcp_tools(ctx.mcp, &ctx.mcp_tools, &ctx.mcp_tool_cnt) != 0)) {
+    /**
+     * Open the stdio MCP client bridged into the Kali sandbox container.
+     * This will allow the agent to discover and invoke registered MCP tools.
+     */
+    if (lib_unlikely(pentest_open_mcp(&ctx) != 0)) {
         goto cleanup;
     }
 
@@ -1078,15 +1229,17 @@ int main(int argc, char **argv)
         goto cleanup;
     }
 
-    printf("tools registered: %zu (MCP=%zu)\n", lib_tool_count(ctx.tools), ctx.mcp_tool_cnt);
+    if (lib_unlikely(pentest_init_skills(&cfg.skill, &ctx.skills) != 0)) {
+        goto cleanup;
+    }
 
     cfg.loop.shared_ctx = &ctx;
     cfg.loop.user_ctx   = &ctx;
+    cfg.loop.skills     = ctx.skills;
     ctx.loop = lib_loop_new(&cfg.loop, &loop_ops);
     if (lib_unlikely(ctx.loop == NULL)) {
         goto cleanup;
     }
-    ctx.skills = lib_loop_skills(ctx.loop);
 
     cfg.agent.user_ctx = &ctx;
     aops.on_llm   = pentest_on_llm;
@@ -1117,6 +1270,6 @@ int main(int argc, char **argv)
     rc = (lrc == LIB_LOOP_OK) ? 0 : 1;
 
 cleanup:
-    pentest_teardown(&ctx, agent, cfg_init ? &cfg : NULL);
+    pentest_teardown(&ctx, agent, &cfg);
     return rc;
 }

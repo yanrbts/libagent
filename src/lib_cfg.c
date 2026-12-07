@@ -47,12 +47,16 @@
 #define CFG_DEF_LOOP_STEPS     24u
 #define CFG_DEF_LOOP_INBOX     64u
 
+#define CFG_MAX_ACTIVE_SKILLS  128u
+#define CFG_DEF_SKILL_ENABLED  1
+#define CFG_DEF_SKILL_INJECT   1
+#define CFG_DEF_SKILL_DIR      "./skills"
 /**
  * Free a heap string stored in a const char* field.
  *
  * @param[in] p  Pointer previously allocated with lib_strdup_ex (NULL-safe).
  */
-static void cfg_free_const_str(const char *p)
+static inline void cfg_free_const_str(const char *p)
 {
     if (p == NULL) {
         return;
@@ -66,7 +70,7 @@ static void cfg_free_const_str(const char *p)
  * @param[in] val  Double value extracted from cJSON.
  * @return         1 if finite, 0 otherwise.
  */
-static int cfg_is_finite_num(double val)
+static inline int cfg_is_finite_num(double val)
 {
     return isfinite(val) ? 1 : 0;
 }
@@ -614,6 +618,142 @@ static lib_cfg_err_t cfg_parse_tools(lib_cfg_t *cfg, const cJSON *root)
     return LIB_CFG_OK;
 }
 
+/**
+- Free heap resources owned by lib_skill_cfg_t.
+ *
+- @param[in,out] sk  Skill configuration struct (NULL-safe).
+ */
+static void cfg_free_skill(lib_skill_cfg_t *sk)
+{
+    size_t i = 0u;
+
+    if (sk == NULL) {
+        return;
+    }
+
+    free(sk->dir);
+    sk->dir = NULL;
+
+    if (sk->active != NULL) {
+        for (i = 0u; i < sk->active_cnt; i++) {
+            free(sk->active[i]);
+        }
+        free(sk->active);
+        sk->active = NULL;
+    }
+    sk->active_cnt = 0u;
+}
+
+/**
+- Parse "skills" (or fallback "skill") section into lib_skill_cfg_t.
+ *
+- @param[in,out] sk    Target skill configuration struct.
+- @param[in]     root  Root JSON object.
+- @return              LIB_CFG_OK on success, or an error code.
+ */
+static lib_cfg_err_t cfg_parse_skill(lib_skill_cfg_t *sk, const cJSON *root)
+{
+    const cJSON  *sec    = cJSON_GetObjectItemCaseSensitive(root, "skills");
+    const cJSON  *act    = NULL;
+    char        **list   = NULL;
+    int           cnt    = 0;
+    int           i      = 0;
+    size_t        out_i  = 0u;
+    lib_cfg_err_t rc     = LIB_CFG_OK;
+
+    if (sec == NULL || cJSON_IsNull(sec)) {
+        sec = cJSON_GetObjectItemCaseSensitive(root, "skill");
+    }
+    if (sec == NULL || cJSON_IsNull(sec)) {
+        return LIB_CFG_OK;
+    }
+
+    if (!cJSON_IsObject(sec)) {
+        lib_err_emit_msg(LIB_ERR_DOM_AGENT, LIB_ERR_INVALID_ARG,
+                         "'skills' section must be a JSON object");
+        return LIB_CFG_ERR_SCHEMA;
+    }
+
+    rc = cfg_set_bool(sec, "enabled", &sk->enabled);
+    if (rc != LIB_CFG_OK) return rc;
+
+    rc = cfg_set_mut_str(&sk->dir, sec, "dir", 1);
+    if (rc != LIB_CFG_OK) return rc;
+
+    rc = cfg_set_bool(sec, "auto_inject", &sk->auto_inject);
+    if (rc != LIB_CFG_OK) return rc;
+
+    act = cJSON_GetObjectItemCaseSensitive(sec, "active");
+    if (act == NULL || cJSON_IsNull(act)) {
+        return LIB_CFG_OK;
+    }
+    if (!cJSON_IsArray(act)) {
+        lib_err_emit_msg(LIB_ERR_DOM_AGENT, LIB_ERR_INVALID_ARG,
+                         "skills.active must be a JSON array");
+        return LIB_CFG_ERR_SCHEMA;
+    }
+
+    cnt = cJSON_GetArraySize(act);
+    if (cnt <= 0) {
+        cfg_free_skill(sk);
+        return LIB_CFG_OK;
+    }
+    if ((size_t)cnt > CFG_MAX_ACTIVE_SKILLS) {
+        lib_err_emit_msg(LIB_ERR_DOM_AGENT, LIB_ERR_INVALID_ARG,
+                         "skills.active exceeds max allowed entries (%u)",
+                         (unsigned)CFG_MAX_ACTIVE_SKILLS);
+        return LIB_CFG_ERR_SCHEMA;
+    }
+
+    list = (char **)calloc((size_t)cnt, sizeof(*list));
+    if (lib_unlikely(list == NULL)) {
+        lib_err_emit_msg(LIB_ERR_DOM_AGENT, LIB_ERR_NOMEM,
+                         "failed to allocate skills.active array");
+        return LIB_CFG_ERR_MEM;
+    }
+
+    for (i = 0; i < cnt; i++) {
+        const cJSON *elem = cJSON_GetArrayItem(act, i);
+        int          oom  = 0;
+
+        if (!cJSON_IsString(elem) || elem->valuestring == NULL ||
+            elem->valuestring[0] == '\0') {
+            lib_err_emit_msg(LIB_ERR_DOM_AGENT, LIB_ERR_INVALID_ARG,
+                             "skills.active[%d] must be a non-empty string", i);
+            rc = LIB_CFG_ERR_SCHEMA;
+            goto fail_active;
+        }
+
+        list[out_i] = lib_strdup_ex(elem->valuestring, &oom);
+        if (lib_unlikely(oom || list[out_i] == NULL)) {
+            free(list[out_i]);
+            lib_err_emit_msg(LIB_ERR_DOM_AGENT, LIB_ERR_NOMEM,
+                             "failed to allocate skills.active[%d]", i);
+            rc = LIB_CFG_ERR_MEM;
+            goto fail_active;
+        }
+        out_i++;
+    }
+
+    /* Replace any prior active list cleanly */
+    if (sk->active != NULL) {
+        for (size_t k = 0u; k < sk->active_cnt; k++) {
+            free(sk->active[k]);
+        }
+        free(sk->active);
+    }
+    sk->active     = list;
+    sk->active_cnt = out_i;
+    return LIB_CFG_OK;
+
+fail_active:
+    for (size_t k = 0u; k < out_i; k++) {
+        free(list[k]);
+    }
+    free(list);
+    return rc;
+}
+
 lib_cfg_err_t lib_cfg_init_defaults(lib_cfg_t *cfg)
 {
     int oom = 0;
@@ -652,9 +792,13 @@ lib_cfg_err_t lib_cfg_init_defaults(lib_cfg_t *cfg)
     cfg->loop.max_total_steps = CFG_DEF_LOOP_STEPS;
     cfg->loop.max_inbox_msgs  = CFG_DEF_LOOP_INBOX;
 
+    cfg->skill.enabled     = CFG_DEF_SKILL_ENABLED;
+    cfg->skill.auto_inject = CFG_DEF_SKILL_INJECT;
+    cfg->skill.dir         = lib_strdup_ex(CFG_DEF_SKILL_DIR, &oom);
+
     if (lib_unlikely(oom || cfg->llm.endpoint == NULL || cfg->llm.model == NULL ||
                      cfg->exec.container_id == NULL || cfg->agent.name == NULL ||
-                     cfg->loop.name == NULL)) {
+                     cfg->loop.name == NULL || cfg->skill.dir == NULL)) {
         lib_cfg_free(cfg);
         lib_err_emit_msg(LIB_ERR_DOM_AGENT, LIB_ERR_NOMEM,
                          "failed to allocate default configuration strings");
@@ -667,7 +811,6 @@ lib_cfg_err_t lib_cfg_init_defaults(lib_cfg_t *cfg)
 lib_cfg_err_t lib_cfg_load_json(const char *json_str, lib_cfg_t *out_cfg)
 {
     cJSON        *root = NULL;
-    lib_cfg_t     tmp;
     lib_cfg_err_t rc   = LIB_CFG_OK;
 
     if (lib_unlikely(json_str == NULL || out_cfg == NULL)) {
@@ -676,58 +819,62 @@ lib_cfg_err_t lib_cfg_load_json(const char *json_str, lib_cfg_t *out_cfg)
         return LIB_CFG_ERR_ARG;
     }
 
-    rc = lib_cfg_init_defaults(&tmp);
+    memset(out_cfg, 0, sizeof(*out_cfg));
+
+    rc = lib_cfg_init_defaults(out_cfg);
     if (lib_unlikely(rc != LIB_CFG_OK)) {
         return rc;
     }
 
     root = cJSON_Parse(json_str);
     if (lib_unlikely(root == NULL)) {
-        lib_cfg_free(&tmp);
+        rc = LIB_CFG_ERR_PARSE;
         lib_err_emit_msg(LIB_ERR_DOM_AGENT, LIB_ERR_INVALID_ARG,
                          "failed to parse JSON configuration");
-        return LIB_CFG_ERR_PARSE;
+        goto fail;
     }
 
     if (lib_unlikely(!cJSON_IsObject(root))) {
-        cJSON_Delete(root);
-        lib_cfg_free(&tmp);
+        rc = LIB_CFG_ERR_SCHEMA;
         lib_err_emit_msg(LIB_ERR_DOM_AGENT, LIB_ERR_INVALID_ARG,
                          "JSON configuration root must be an object");
-        return LIB_CFG_ERR_SCHEMA;
+        goto fail;
     }
 
-    rc = cfg_parse_http(&tmp.http, root);
-    if (rc != LIB_CFG_OK) goto out;
+    rc = cfg_parse_http(&out_cfg->http, root);
+    if (rc != LIB_CFG_OK) goto fail;
 
-    rc = cfg_parse_llm(&tmp.llm, root);
-    if (rc != LIB_CFG_OK) goto out;
+    rc = cfg_parse_llm(&out_cfg->llm, root);
+    if (rc != LIB_CFG_OK) goto fail;
 
     /* Sync http timeout with llm timeout when http.timeout_ms was not explicitly set */
-    if (cJSON_GetObjectItemCaseSensitive(root, "http") == NULL && tmp.llm.timeout_ms > 0) {
-        tmp.http.timeout_ms = tmp.llm.timeout_ms;
+    if (cJSON_GetObjectItemCaseSensitive(root, "http") == NULL && out_cfg->llm.timeout_ms > 0) {
+        out_cfg->http.timeout_ms = out_cfg->llm.timeout_ms;
     }
 
-    rc = cfg_parse_exec(&tmp.exec, root);
-    if (rc != LIB_CFG_OK) goto out;
+    rc = cfg_parse_exec(&out_cfg->exec, root);
+    if (rc != LIB_CFG_OK) goto fail;
 
-    rc = cfg_parse_agent(&tmp, root);
-    if (rc != LIB_CFG_OK) goto out;
+    rc = cfg_parse_agent(out_cfg, root);
+    if (rc != LIB_CFG_OK) goto fail;
 
-    rc = cfg_parse_loop(&tmp.loop, root);
-    if (rc != LIB_CFG_OK) goto out;
+    rc = cfg_parse_loop(&out_cfg->loop, root);
+    if (rc != LIB_CFG_OK) goto fail;
 
-    rc = cfg_parse_tools(&tmp, root);
-    if (rc != LIB_CFG_OK) goto out;
+    rc = cfg_parse_tools(out_cfg, root);
+    if (rc != LIB_CFG_OK) goto fail;
+
+    rc = cfg_parse_skill(&out_cfg->skill, root);
+    if (rc != LIB_CFG_OK) goto fail;
 
     cJSON_Delete(root);
-    lib_cfg_free(out_cfg);
-    *out_cfg = tmp;
     return LIB_CFG_OK;
 
-out:
-    cJSON_Delete(root);
-    lib_cfg_free(&tmp);
+fail:
+    if (root != NULL) {
+        cJSON_Delete(root);
+    }
+    lib_cfg_free(out_cfg);
     return rc;
 }
 
@@ -823,6 +970,8 @@ void lib_cfg_free(lib_cfg_t *cfg)
         }
         free(cfg->tool_overrides);
     }
+
+    cfg_free_skill(&cfg->skill);
 
     memset(cfg, 0, sizeof(*cfg));
 }

@@ -61,8 +61,8 @@
  * }
  */
 
-#ifndef LIBAGENT_LIB_CFG_H
-#define LIBAGENT_LIB_CFG_H
+#ifndef __LIB_CFG_H__
+#define __LIB_CFG_H__
 
 #include "lib_agent.h"
 #include "lib_exec.h"
@@ -70,6 +70,7 @@
 #include "lib_http.h"
 #include "lib_llm.h"
 #include "lib_loop.h"
+#include "lib_skill.h"
 #include "lib_tool.h"
 
 #include <stddef.h>
@@ -112,6 +113,7 @@ typedef struct lib_cfg {
     lib_exec_cfg_t           exec;
     lib_agent_cfg_t          agent;
     lib_loop_cfg_t           loop;
+    lib_skill_cfg_t          skill;
 
     char                    *next_agent;          /* Optional handoff target agent name */
     lib_cfg_tool_override_t *tool_overrides;      /* Heap array of per-tool overrides */
