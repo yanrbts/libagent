@@ -6,8 +6,10 @@
 #include "lib_skill.h"
 #include "unity.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static lib_skill_reg_t *g_reg = NULL;
 
@@ -264,6 +266,39 @@ void test_lib_skill_capacity_limit(void)
     TEST_ASSERT_EQUAL_UINT(256u, lib_skill_count(g_reg));
 }
 
+void test_lib_skill_load_dir_real_skill(void)
+{
+    static const char *const k_skills_dir = "/home/yrb/src/libagent/skills";
+    static const char *const k_skill_file =
+        "/home/yrb/src/libagent/skills/application-security-testing/SKILL.md";
+    char            *active_list[1];
+    lib_skill_cfg_t  cfg;
+    lib_skill_info_t info;
+    size_t           cnt = 99u;
+
+    if (access(k_skill_file, R_OK) != 0) {
+        TEST_IGNORE_MESSAGE("application-security-testing/skill.md not accessible");
+    }
+
+    active_list[0] = "application-security-testing";
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.enabled     = 1;
+    cfg.dir         = (char *)k_skills_dir;
+    cfg.active      = active_list;
+    cfg.active_cnt  = 1u;
+    cfg.auto_inject = 1;
+
+    TEST_ASSERT_EQUAL_INT(LIB_SKILL_OK, lib_skill_load_dir(g_reg, &cfg, &cnt));
+    TEST_ASSERT_GREATER_THAN_UINT(0u, cnt);
+
+    memset(&info, 0, sizeof(info));
+    TEST_ASSERT_EQUAL_INT(LIB_SKILL_OK,
+                          lib_skill_get(g_reg, "application-security-testing", &info));
+    TEST_ASSERT_NOT_NULL(info.prompt);
+    TEST_ASSERT_NOT_EQUAL(0u, strlen(info.prompt));
+    TEST_ASSERT_NOT_EQUAL(0, info.enabled);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -274,5 +309,6 @@ int main(void)
     RUN_TEST(test_lib_skill_remove_preserves_order_and_frees_entry);
     RUN_TEST(test_lib_skill_build_prompt_single_pass_and_edge_cases);
     RUN_TEST(test_lib_skill_capacity_limit);
+    RUN_TEST(test_lib_skill_load_dir_real_skill);
     return UNITY_END();
 }

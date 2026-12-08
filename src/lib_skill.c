@@ -5,15 +5,24 @@
  */
 #include "lib_skill.h"
 #include "lib_error.h"
+#include "md4c.h"
 #include "util.h"
 
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dirent.h>
+#include <errno.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <yaml.h>
 
-#define LIB_SKILL_MAX_ITEMS 256u
-#define LIB_SKILL_DEF_SEP   "\n\n"
-#define LIB_SKILL_INIT_BUF  256u
+#define LIB_SKILL_MAX_ITEMS         256u
+#define LIB_SKILL_DEF_SEP           "\n\n"
+#define LIB_SKILL_INIT_BUF          256u
+#define LIB_SKILL_MAX_FILE_BYTES    (512u * 1024u)
+#define LIB_SKILL_MAX_PATH_LEN      4096
+#define LIB_SKILL_DEFAULT_DESC      "Skill loaded from SKILL.md"
 
 typedef struct lib_skill_entry {
     char  *name;       /* Heap-allocated unique skill identifier */
@@ -453,5 +462,511 @@ lib_skill_err_t lib_skill_build_prompt(const lib_skill_reg_t  *reg,
     }
 
     *out_prompt = buf;
+    return LIB_SKILL_OK;
+}
+
+
+
+/**
+ * Read a regular file into a NUL-terminated heap buffer.
+ *
+ * @param[in]  path     File path to read.
+ * @param[out] out_buf  Receives allocated buffer on success; caller frees.
+ *
+ * @return LIB_SKILL_OK on success, LIB_SKILL_ERR_MEM on OOM, or
+ *         LIB_SKILL_ERR_ARG on I/O or size error.
+ */
+static lib_skill_err_t skill_read_file(const char *path, char **out_buf)
+{
+    struct stat st;
+    FILE       *fp    = NULL;
+    char       *buf   = NULL;
+    size_t      nread = 0u;
+
+    *out_buf = NULL;
+
+    /**
+     * Check that the file exists, is a regular file, and is not too large.
+     * max size is LIB_SKILL_MAX_FILE_BYTES (512 KiB) to avoid excessive memory usage.
+     */
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        return LIB_SKILL_ERR_ARG;
+    }
+    if (st.st_size < 0 || (size_t)st.st_size > LIB_SKILL_MAX_FILE_BYTES) {
+        lib_err_emit_msg(LIB_ERR_DOM_SKILL, LIB_ERR_INVALID_ARG,
+                         "skill file '%s' invalid or exceeds %u bytes",
+                         path, (unsigned)LIB_SKILL_MAX_FILE_BYTES);
+        return LIB_SKILL_ERR_ARG;
+    }
+
+    fp = fopen(path, "rb");
+    if (fp == NULL) {
+        lib_err_emit_msg(LIB_ERR_DOM_SKILL, LIB_ERR_IO,
+                         "failed to open skill file '%s' (errno=%d)", path, errno);
+        return LIB_SKILL_ERR_ARG;
+    }
+
+    buf = (char *)malloc((size_t)st.st_size + 1u);
+    if (lib_unlikely(buf == NULL)) {
+        (void)fclose(fp);
+        lib_err_emit_msg(LIB_ERR_DOM_SKILL, LIB_ERR_NOMEM,
+                         "failed to allocate buffer for '%s'", path);
+        return LIB_SKILL_ERR_MEM;
+    }
+
+    nread = fread(buf, 1u, (size_t)st.st_size, fp);
+    (void)fclose(fp);
+    if (nread != (size_t)st.st_size) {
+        free(buf);
+        lib_err_emit_msg(LIB_ERR_DOM_SKILL, LIB_ERR_IO,
+                         "short read while reading '%s'", path);
+        return LIB_SKILL_ERR_ARG;
+    }
+
+    buf[nread] = '\0';
+    *out_buf = buf;
+
+    return LIB_SKILL_OK;
+}
+
+/**
+ * Callback context for MD4C block scan to detect non-empty Markdown content.
+ */
+static int skill_md_noop_block(MD_BLOCKTYPE type, void *detail, void *userdata)
+{
+    (void)type;
+    (void)detail;
+    (void)userdata;
+    return 0;
+}
+
+static int skill_md_noop_span(MD_SPANTYPE type, void *detail, void *userdata)
+{
+    (void)type;
+    (void)detail;
+    (void)userdata;
+    return 0;
+}
+
+static int skill_md_any_text(MD_TEXTTYPE type, const MD_CHAR *text, MD_SIZE size, void *userdata)
+{
+    int *has_content = (int *)userdata;
+
+    (void)type;
+    (void)text;
+    if (has_content != NULL && size > 0u) {
+        *has_content = 1;
+    }
+    return 0;
+}
+
+static int skill_md_has_content(const char *body)
+{
+    MD_PARSER parser;
+    int       has_content = 0;
+    size_t    len         = 0u;
+
+    if (body == NULL || body[0] == '\0') {
+        return 0;
+    }
+
+    len = strlen(body);
+    memset(&parser, 0, sizeof(parser));
+    parser.abi_version = 0;
+    parser.enter_block = skill_md_noop_block;
+    parser.leave_block = skill_md_noop_block;
+    parser.enter_span  = skill_md_noop_span;
+    parser.leave_span  = skill_md_noop_span;
+    parser.text        = skill_md_any_text;
+
+    if (md_parse(body, (MD_SIZE)len, &parser, &has_content) != 0) {
+        return 0;
+    }
+    return has_content;
+}
+
+/**
+ * Check whether half-open line range [start, end) is a YAML frontmatter fence ("---").
+ */
+static int skill_is_dash_fence(const char *start, const char *end)
+{
+    if (start == NULL || end == NULL || start >= end) {
+        return 0;
+    }
+
+    while (start < end && (*start == ' ' || *start == '\t')) {
+        start++;
+    }
+    while (end > start && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r')) {
+        end--;
+    }
+
+    return (size_t)(end - start) == 3u && memcmp(start, "---", 3u) == 0;
+}
+
+/**
+ * Locate frontmatter slice [fm_start, fm_end) and raw body pointer in @p raw.
+ *
+ * @return 1 if a closed frontmatter block was found, 0 otherwise.
+ */
+static int skill_locate_frontmatter(const char  *raw,
+                                    const char **out_fm_start,
+                                    size_t      *out_fm_len,
+                                    const char **out_body)
+{
+    const char *first_nl = strchr(raw, '\n');
+    const char *cur      = NULL;
+    const char *fm_start = NULL;
+
+    *out_fm_start = NULL;
+    *out_fm_len   = 0u;
+    *out_body     = raw;
+
+    if (first_nl == NULL || !skill_is_dash_fence(raw, first_nl)) {
+        return 0;
+    }
+
+    fm_start = first_nl + 1;
+    cur      = fm_start;
+
+    while (*cur != '\0') {
+        const char *nl      = strchr(cur, '\n');
+        const char *line_end = (nl != NULL) ? nl : (cur + strlen(cur));
+
+        if (skill_is_dash_fence(cur, line_end)) {
+            const char *body = (nl != NULL) ? (nl + 1) : line_end;
+
+            while (*body == '\r' || *body == '\n') {
+                body++;
+            }
+            *out_fm_start = fm_start;
+            *out_fm_len   = (size_t)(cur - fm_start);
+            *out_body     = body;
+            return 1;
+        }
+
+        if (nl == NULL) {
+            break;
+        }
+        cur = nl + 1;
+    }
+
+    return 0;
+}
+
+/**
+ * Parse a YAML frontmatter byte slice using libyaml to extract name and description.
+ */
+static lib_skill_err_t skill_parse_yaml_fields(const char  *fm_buf,
+                                               size_t       fm_len,
+                                               char       **out_name,
+                                               char       **out_desc)
+{
+    yaml_parser_t   parser;
+    yaml_event_t    event;
+    int             done        = 0;
+    int             in_root_map = 0;
+    int             expect_val  = 0;
+    char           *cur_key     = NULL;
+    lib_skill_err_t rc          = LIB_SKILL_OK;
+
+    if (!yaml_parser_initialize(&parser)) {
+        return LIB_SKILL_ERR_MEM;
+    }
+    yaml_parser_set_input_string(&parser, (const unsigned char *)fm_buf, fm_len);
+
+    while (!done) {
+        if (!yaml_parser_parse(&parser, &event)) {
+            rc = LIB_SKILL_ERR_ARG;
+            break;
+        }
+
+        switch (event.type) {
+        case YAML_STREAM_END_EVENT:
+            done = 1;
+            break;
+
+        case YAML_MAPPING_START_EVENT:
+            if (!in_root_map) {
+                in_root_map = 1;
+                expect_val  = 0;
+            }
+            break;
+
+        case YAML_MAPPING_END_EVENT:
+            if (in_root_map && cur_key == NULL) {
+                in_root_map = 0;
+            }
+            break;
+
+        case YAML_SCALAR_EVENT:
+            if (in_root_map) {
+                const char *val = (const char *)event.data.scalar.value;
+                if (!expect_val) {
+                    free(cur_key);
+                    cur_key = strdup(val ? val : "");
+                    expect_val = (cur_key != NULL) ? 1 : 0;
+                    if (cur_key == NULL) {
+                        rc   = LIB_SKILL_ERR_MEM;
+                        done = 1;
+                    }
+                } else {
+                    if (strcmp(cur_key, "name") == 0 && out_name != NULL && *out_name == NULL) {
+                        *out_name = strdup(val ? val : "");
+                        if (*out_name == NULL) {
+                            rc   = LIB_SKILL_ERR_MEM;
+                            done = 1;
+                        }
+                    } else if (strcmp(cur_key, "description") == 0 &&
+                               out_desc != NULL && *out_desc == NULL) {
+                        *out_desc = strdup(val ? val : "");
+                        if (*out_desc == NULL) {
+                            rc   = LIB_SKILL_ERR_MEM;
+                            done = 1;
+                        }
+                    }
+                    free(cur_key);
+                    cur_key    = NULL;
+                    expect_val = 0;
+                }
+            }
+            break;
+
+        default:
+            break;
+        }
+
+        yaml_event_delete(&event);
+    }
+
+    free(cur_key);
+    yaml_parser_delete(&parser);
+
+    if (rc != LIB_SKILL_OK) {
+        if (out_name != NULL) {
+            free(*out_name);
+            *out_name = NULL;
+        }
+        if (out_desc != NULL) {
+            free(*out_desc);
+            *out_desc = NULL;
+        }
+    }
+    return rc;
+}
+
+/**
+ * Parse optional YAML frontmatter via libyaml and validate/locate Markdown body via MD4C.
+ *
+ * @param[in]  raw          NUL-terminated skill file buffer (may be NULL).
+ * @param[out] out_fm_name  Extracted frontmatter `name` (caller frees; NULL if absent).
+ * @param[out] out_fm_desc  Extracted frontmatter `description` (caller frees; NULL if absent).
+ * @param[out] out_body     Pointer to start of Markdown body inside @p raw.
+ *
+ * @return LIB_SKILL_OK on success, or a negative lib_skill_err_t code on error.
+ */
+static lib_skill_err_t skill_parse_frontmatter(char        *raw,
+                                               char       **out_fm_name,
+                                               char       **out_fm_desc,
+                                               const char **out_body)
+{
+    const char     *fm_start = NULL;
+    size_t          fm_len   = 0u;
+    const char     *cand     = NULL;
+    const char     *body     = raw;
+    lib_skill_err_t rc       = LIB_SKILL_OK;
+
+    if (out_fm_name != NULL) *out_fm_name = NULL;
+    if (out_fm_desc != NULL) *out_fm_desc = NULL;
+    if (raw == NULL) {
+        if (out_body != NULL) {
+            *out_body = NULL;
+        }
+        return LIB_SKILL_OK;
+    }
+
+    /**
+     * Locate YAML frontmatter block if present, 
+     * and parse it to extract `name` and `description` fields.
+     */
+    if (skill_locate_frontmatter(raw, &fm_start, &fm_len, &cand)) {
+        /**
+         * Parse YAML frontmatter fields using libyaml
+         */
+        rc = skill_parse_yaml_fields(fm_start, fm_len, out_fm_name, out_fm_desc);
+        if (lib_unlikely(rc != LIB_SKILL_OK)) {
+            lib_err_emit_msg(LIB_ERR_DOM_SKILL, LIB_ERR_INVALID_ARG,
+                             "failed parsing YAML frontmatter (rc=%d)", (int)rc);
+            return rc;
+        }
+
+        /**
+         * Check if the Markdown body has any content.
+         */
+        if (skill_md_has_content(cand)) {
+            body = cand;
+        }
+    }
+
+    if (out_body != NULL) {
+        *out_body = body;
+    }
+
+    return LIB_SKILL_OK;
+}
+
+/**
+ * Determine whether a skill should be enabled based on cfg->active.
+ *
+ * @param[in] cfg   Skill configuration (may be NULL).
+ * @param[in] name  Skill name.
+ *
+ * @return 1 if enabled, 0 if disabled.
+ */
+static int skill_resolve_enabled(const lib_skill_cfg_t *cfg, const char *name)
+{
+    size_t i = 0u;
+
+    if (cfg == NULL || cfg->active == NULL || cfg->active_cnt == 0u) {
+        return 1;
+    }
+    if (name == NULL) {
+        return 0;
+    }
+    for (i = 0u; i < cfg->active_cnt; i++) {
+        if (cfg->active[i] != NULL && strcmp(cfg->active[i], name) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/**
+ * Load <cfg->dir>/<entry>/SKILL.md and register it in reg via lib_skill_add().
+ *
+ * @param[in,out] reg        Target skill registry.
+ * @param[in]     cfg        Skill configuration.
+ * @param[in]     entry      Subdirectory name under cfg->dir.
+ * @param[out]    out_added  Set to 1 if added or updated, 0 if skipped.
+ *
+ * @return LIB_SKILL_OK on success or skip, or a negative lib_skill_err_t code.
+ */
+static lib_skill_err_t skill_load_entry(lib_skill_reg_t       *reg,
+                                        const lib_skill_cfg_t *cfg,
+                                        const char            *entry,
+                                        int                   *out_added)
+{
+    char             md_path[LIB_SKILL_MAX_PATH_LEN];
+    char            *raw     = NULL;
+    char            *fm_name = NULL;
+    char            *fm_desc = NULL;
+    const char      *body    = NULL;
+    int              n       = 0;
+    int              enabled = 0;
+    lib_skill_err_t  rc      = LIB_SKILL_OK;
+    lib_skill_spec_t spec;
+
+    *out_added = 0;
+
+    if (entry == NULL || entry[0] == '\0') {
+        return LIB_SKILL_OK;
+    }
+    if (entry[0] == '.' &&
+        (entry[1] == '\0' || (entry[1] == '.' && entry[2] == '\0'))) {
+        return LIB_SKILL_OK;
+    }
+
+    n = snprintf(md_path, sizeof(md_path), "%s/%s/SKILL.md", cfg->dir, entry);
+    if (n < 0 || (size_t)n >= sizeof(md_path)) {
+        lib_err_emit_msg(LIB_ERR_DOM_SKILL, LIB_ERR_INVALID_ARG,
+                         "skill path too long for '%s/%s'", cfg->dir, entry);
+        return LIB_SKILL_ERR_ARG;
+    }
+
+    rc = skill_read_file(md_path, &raw);
+    /* Skip directories or entries without a valid SKILL.md file */
+    if (rc == LIB_SKILL_ERR_ARG) return LIB_SKILL_OK;
+    if (rc != LIB_SKILL_OK)      return rc;
+
+    rc = skill_parse_frontmatter(raw, &fm_name, &fm_desc, &body);
+    if (lib_unlikely(rc != LIB_SKILL_OK)) {
+        free(raw);
+        return rc;
+    }
+
+    /**
+     * Determine the skill enable skill loading
+     */
+    enabled = skill_resolve_enabled(cfg, entry);
+
+    memset(&spec, 0, sizeof(spec));
+    spec.name     = entry;
+    spec.desc     = (fm_desc != NULL && fm_desc[0] != '\0') ? fm_desc : LIB_SKILL_DEFAULT_DESC;
+    spec.prompt   = (*body != '\0') ? body : raw;
+    spec.tool_tag = "pentest";
+    spec.enabled  = enabled;
+
+    rc = lib_skill_add(reg, &spec);
+    if (rc == LIB_SKILL_ERR_EXIST) {
+        rc = lib_skill_set_enabled(reg, entry, enabled);
+    }
+
+    free(fm_name);
+    free(fm_desc);
+    free(raw);
+
+    if (lib_unlikely(rc != LIB_SKILL_OK)) {
+        return rc;
+    }
+
+    *out_added = 1;
+    return LIB_SKILL_OK;
+}
+
+lib_skill_err_t lib_skill_load_dir(lib_skill_reg_t        *reg,
+                                    const lib_skill_cfg_t *cfg,
+                                    size_t                *out_cnt)
+{
+    DIR           *dir    = NULL;
+    struct dirent *ent    = NULL;
+    size_t         loaded = 0u;
+    lib_skill_err_t rc    = LIB_SKILL_OK;
+
+    if (out_cnt != NULL) *out_cnt = 0u;
+    
+    if (lib_unlikely(reg == NULL)) {
+        lib_err_emit_msg(LIB_ERR_DOM_SKILL, LIB_ERR_INVALID_ARG,
+                         "lib_skill_load_dir received NULL registry");
+        return LIB_SKILL_ERR_ARG;
+    }
+    if (cfg == NULL || !cfg->enabled || cfg->dir == NULL || cfg->dir[0] == '\0') {
+        return LIB_SKILL_OK;
+    }
+
+    dir = opendir(cfg->dir);
+    if (lib_unlikely(dir == NULL)) {
+        lib_err_emit_msg(LIB_ERR_DOM_SKILL, LIB_ERR_IO,
+                         "failed to open skills directory '%s' (errno=%d)",
+                         cfg->dir, errno);
+        return LIB_SKILL_ERR_ARG;
+    }
+
+    while ((ent = readdir(dir)) != NULL) {
+        int added = 0;
+
+        rc = skill_load_entry(reg, cfg, ent->d_name, &added);
+        if (lib_unlikely(rc != LIB_SKILL_OK)) {
+            (void)closedir(dir);
+            return rc;
+        }
+        if (added) {
+            loaded++;
+        }
+    }
+
+    (void)closedir(dir);
+    if (out_cnt != NULL) {
+        *out_cnt = loaded;
+    }
     return LIB_SKILL_OK;
 }

@@ -167,6 +167,29 @@ LIBAGENT_API lib_skill_err_t lib_skill_build_prompt(const lib_skill_reg_t *reg,
                                        const char *sep,
                                        char **out_prompt);
 
+/**
+ * @brief Load Markdown skills from @p cfg->dir into @p reg according to @p cfg.
+ *
+ * Scans @p cfg->dir for `<entry>/SKILL.md` subdirectories, extracts YAML
+ * frontmatter metadata (`name` and `description`) plus the Markdown body, and
+ * registers each skill into @p reg via lib_skill_add(). When @p cfg->active_cnt
+ * is greater than zero, skills listed in @p cfg->active are enabled and all
+ * other loaded skills are disabled; when @p cfg->active_cnt is zero, loaded
+ * skills default to enabled.
+ *
+ * If @p cfg is NULL or @p cfg->enabled is zero, no directory scan is performed
+ * and the function returns LIB_MGSKILL_OK with @p out_cnt set to 0.
+ *
+ * @param[in,out] reg      Target skill registry to populate (must not be NULL).
+ * @param[in]     cfg      Skill configuration driving directory, active list, and enable flag.
+ * @param[out]    out_cnt  Optional counter receiving number of skills added or updated.
+ *
+ * @return LIB_MGSKILL_OK on success, or a negative lib_mgskill_err_t code on failure.
+ */
+LIBAGENT_API lib_skill_err_t lib_skill_load_dir(lib_skill_reg_t         *reg,
+                                                const lib_skill_cfg_t   *cfg,
+                                                size_t                  *out_cnt);
+
 #ifdef __cplusplus
 }
 #endif

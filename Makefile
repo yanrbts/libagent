@@ -27,7 +27,7 @@ DEPFLAGS       = -MMD -MP
 STATIC_CFLAGS := $(CFLAGS)
 SHARED_CFLAGS := $(CFLAGS) -fPIC
 LDFLAGS       ?=
-LDLIBS        ?= -lm -lpthread
+LDLIBS        ?= -lm -lpthread -lyaml
 
 TLS ?= 0
 ifeq ($(TLS),1)

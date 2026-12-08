@@ -26,6 +26,8 @@ extern "C" {
 int64_t lib_mono_ms(void);
 int lib_set_nonblock(int fd);
 void lib_close_fd(int *fd);
+char *lib_trim_inplace(char *s);
+char *lib_unquote_inplace(char *s);
 
 static inline char *lib_strndup_ex(const char *src, size_t len, int *oom)
 {

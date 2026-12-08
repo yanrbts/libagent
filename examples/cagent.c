@@ -83,6 +83,7 @@ static void pentest_print_usage(const char *prog_name)
     (void)printf("Usage: %s [-c <config.json>] [target]\n"
                  "  -c, --config <path>  Path to JSON configuration file\n"
                  "  -t, --target <target>  Target for the penetration test\n"
+                 "  -i, --install        Install required dependencies\n"
                  "  -h, --help           Show this help message\n",
                  name);
 }
@@ -493,6 +494,67 @@ static int pentest_consume_inbox_if_needed(pentest_app_ctx_t *ctx)
 }
 
 /**
+ * Build the temporary LLM message array with enabled skill instructions prepended
+ * as a leading system message when available.
+ *
+ * Caller must free *out_msgs and *out_skill_prompt after lib_llm_chat returns.
+ */
+static int pentest_build_llm_msgs(const pentest_app_ctx_t  *ctx,
+                                  lib_llm_msg_t     **out_msgs,
+                                  size_t             *out_cnt,
+                                  char              **out_skill_prompt)
+{
+    char          *skill_prompt = NULL;
+    size_t         extra_sys    = 0u;
+    size_t         total_cnt    = 0u;
+    size_t         idx          = 0u;
+    size_t         i            = 0u;
+    lib_llm_msg_t *msgs         = NULL;
+
+    *out_msgs         = NULL;
+    *out_cnt          = 0u;
+    *out_skill_prompt = NULL;
+
+    if (ctx->skills != NULL &&
+        lib_skill_build_prompt(ctx->skills, "\n\n", &skill_prompt) == LIB_SKILL_OK &&
+        skill_prompt != NULL && skill_prompt[0] != '\0') {
+        extra_sys = 1u;
+    }
+
+    if (extra_sys > SIZE_MAX - ctx->hist_cnt) {
+        free(skill_prompt);
+        return -1;
+    }
+    total_cnt = extra_sys + ctx->hist_cnt;
+
+    msgs = (lib_llm_msg_t *)calloc(total_cnt, sizeof(*msgs));
+    if (lib_unlikely(msgs == NULL)) {
+        free(skill_prompt);
+        return -1;
+    }
+
+    if (extra_sys > 0u) {
+        msgs[idx].role    = LIB_LLM_ROLE_SYSTEM;
+        msgs[idx].content = skill_prompt;
+        idx++;
+    }
+
+    for (i = 0u; i < ctx->hist_cnt; i++) {
+        msgs[idx + i].role         = ctx->history[i].role;
+        msgs[idx + i].content      = ctx->history[i].content;
+        msgs[idx + i].tool_call_id = ctx->history[i].tool_call_id;
+        msgs[idx + i].name         = ctx->history[i].name;
+        msgs[idx + i].tool_calls   = ctx->history[i].tool_calls;
+        msgs[idx + i].tool_count   = ctx->history[i].tool_count;
+    }
+
+    *out_msgs         = msgs;
+    *out_cnt          = total_cnt;
+    *out_skill_prompt = skill_prompt;
+    return 0;
+}
+
+/**
  * Agent LLM turn callback advancing conversation state and capturing tool calls
  * or the final report.
  */
@@ -501,14 +563,15 @@ static lib_agent_err_t pentest_on_llm(void                  *user_ctx,
                                       size_t                 step_idx,
                                       lib_agent_turn_kind_t *out_kind)
 {
-    pentest_app_ctx_t  *ctx     = (pentest_app_ctx_t *)user_ctx;
-    lib_llm_msg_t      *msgs    = NULL;
-    lib_llm_tool_def_t *defs    = NULL;
-    size_t              def_cnt = 0u;
+    pentest_app_ctx_t  *ctx          = (pentest_app_ctx_t *)user_ctx;
+    lib_llm_msg_t      *msgs         = NULL;
+    char               *skill_prompt = NULL;
+    size_t              msg_cnt      = 0u;
+    lib_llm_tool_def_t *defs         = NULL;
+    size_t              def_cnt      = 0u;
     lib_llm_res_t       res;
-    lib_tool_err_t      trc     = LIB_TOOL_OK;
-    lib_llm_err_t       lrc     = LIB_LLM_OK;
-    size_t              i       = 0u;
+    lib_tool_err_t      trc          = LIB_TOOL_OK;
+    lib_llm_err_t       lrc          = LIB_LLM_OK;
 
     (void)agent_name;
     (void)step_idx;
@@ -537,30 +600,22 @@ static lib_agent_err_t pentest_on_llm(void                  *user_ctx,
         return LIB_AGENT_OK;
     }
 
-    msgs = (lib_llm_msg_t *)calloc(ctx->hist_cnt, sizeof(*msgs));
-    if (lib_unlikely(msgs == NULL)) {
+    if (lib_unlikely(pentest_build_llm_msgs(ctx, &msgs, &msg_cnt, &skill_prompt) != 0)) {
         lib_err_emit_msg(LIB_ERR_DOM_AGENT, LIB_ERR_NOMEM,
-                         "failed to allocate LLM message array");
+                         "failed to build LLM message array");
         return LIB_AGENT_ERR_MEM;
-    }
-
-    for (i = 0u; i < ctx->hist_cnt; i++) {
-        msgs[i].role         = ctx->history[i].role;
-        msgs[i].content      = ctx->history[i].content;
-        msgs[i].tool_call_id = ctx->history[i].tool_call_id;
-        msgs[i].name         = ctx->history[i].name;
-        msgs[i].tool_calls   = ctx->history[i].tool_calls;
-        msgs[i].tool_count   = ctx->history[i].tool_count;
     }
 
     trc = lib_tool_llm_defs(ctx->tools, &defs, &def_cnt);
     if (lib_unlikely(trc != LIB_TOOL_OK)) {
+        free(skill_prompt);
         free(msgs);
         return LIB_AGENT_ERR_LLM;
     }
 
-    lrc = lib_llm_chat(ctx->llm, msgs, ctx->hist_cnt, defs, def_cnt, &res);
+    lrc = lib_llm_chat(ctx->llm, msgs, msg_cnt, defs, def_cnt, &res);
     lib_tool_free_defs(defs, def_cnt);
+    free(skill_prompt);
     free(msgs);
 
     if (lib_unlikely(lrc != LIB_LLM_OK)) {
@@ -587,14 +642,18 @@ static lib_agent_err_t pentest_on_llm(void                  *user_ctx,
 
     if (res.text != NULL) {
         (void)snprintf(ctx->final_report, sizeof(ctx->final_report), "%s", res.text);
-        (void)pentest_add_msg(ctx, LIB_LLM_ROLE_ASSISTANT, res.text,
-                              NULL, NULL, NULL, 0u);
+        if (lib_unlikely(pentest_add_msg(ctx, LIB_LLM_ROLE_ASSISTANT, res.text,
+                                         NULL, NULL, NULL, 0u) != 0)) {
+            lib_llm_free_res(&res);
+            return LIB_AGENT_ERR_MEM;
+        }
         if (ctx->loop != NULL && ctx->next_agent != NULL && ctx->next_agent[0] != '\0') {
             (void)lib_loop_send(ctx->loop, ctx->agent_name, ctx->next_agent,
                                 LIB_LOOP_MSG_HANDOFF, ctx->final_report,
                                 strlen(ctx->final_report), 1, NULL);
         }
     }
+
     lib_llm_free_res(&res);
     ctx->finalized = 1;
     *out_kind = LIB_AGENT_TURN_FINAL;
@@ -924,8 +983,9 @@ static void pentest_teardown(pentest_app_ctx_t *ctx,
  *
  * @return 0 on success, or -1 on command execution failure.
  */
-static int pentest_sandbox_ready(void)
+static int pentest_sandbox_ready(bool force_build)
 {
+    int rc = 0;
     /**
      * Check if the "kali-sandbox" container is running. 
      * If not, build the "kali-slim" image and start the container.
@@ -933,7 +993,28 @@ static int pentest_sandbox_ready(void)
     char *const inspect_argv[] = {
         "docker", "inspect", "--format", "{{.State.Running}}", "kali-sandbox", NULL
     };
-    if (lib_exec_argv(inspect_argv) != 0) {
+    rc = lib_exec_argv(inspect_argv);
+
+    if (rc != 0 || force_build) {
+        /**
+         * If the container is not running or force_build is true, 
+         * remove the existing container (if any),
+         * build the "kali-slim" image, and start a new "kali-sandbox" 
+         * container in detached mode with "sleep infinity" to keep it running.
+         */
+        if (rc == 0 && force_build) {
+            char *const rm_argv[] = {
+                "docker", "rm", 
+                "-f", "kali-sandbox", 
+                NULL 
+            };
+            if (lib_unlikely(lib_exec_argv(rm_argv) != 0)) {
+                lib_err_emit_msg(LIB_ERR_DOM_LLM, LIB_ERR_INTERNAL,
+                                "failed to rm kali-sandbox container");
+                return -1;
+            }
+        }
+        
         char *const build_argv[] = {
             "docker", "build",
             "-f", "./Dockerfile",
@@ -1024,24 +1105,29 @@ static int pentest_open_mcp(pentest_app_ctx_t *ctx)
     return 0;
 }
 
-int pentest_init_skills(const lib_skill_cfg_t *scfg, lib_skill_reg_t **out_reg)
+static int pentest_init_skills(const lib_skill_cfg_t *scfg, lib_skill_reg_t **out_reg)
 {
-    (void)scfg;
-
-    lib_skill_reg_t *reg = NULL;
+    lib_skill_reg_t *reg        = NULL;
+    lib_skill_err_t  rc         = LIB_SKILL_OK;
+    size_t           loaded_cnt = 0u;
 
     if (lib_unlikely(out_reg == NULL)) {
         return -1;
     }
+
+    *out_reg = NULL;
 
     reg = lib_skill_new();
     if (lib_unlikely(reg == NULL)) {
         return -1;
     }
 
-    /* 1. Register built-in skills via lib_skill_add() */
-    /* 2. If scfg != NULL && scfg->enabled: load from scfg->dir (if set)
-     *    and apply scfg->active via lib_skill_set_enabled() */
+    /* Register built-in skills here via lib_skill_add() if needed */
+    rc = lib_skill_load_dir(reg, scfg, &loaded_cnt);
+    if (lib_unlikely(rc != LIB_SKILL_OK)) {
+        lib_skill_free(reg);
+        return -1;
+    }
 
     *out_reg = reg;
     return 0;
@@ -1061,11 +1147,13 @@ static int pentest_parse_args(int           argc,
                               char        **argv,
                               const char  **cfg_path,
                               const char  **target,
+                              bool         *install_out,
                               int          *help_out)
 {
     static const struct option long_opts[] = {
         { "config", required_argument, NULL, 'c' },
         { "target", required_argument, NULL, 't' },
+        { "install", no_argument,      NULL, 'i' },
         { "help",   no_argument,       NULL, 'h' },
         { NULL,     0,                 NULL, 0   }
     };
@@ -1082,7 +1170,7 @@ static int pentest_parse_args(int           argc,
     *help_out = 0;
 
     opterr = 0;
-    while ((opt = getopt_long(argc, argv, "c:t:h", long_opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "c:t:ih", long_opts, NULL)) != -1) {
         switch (opt) {
         case 'c':
             if (optarg == NULL || optarg[0] == '\0') {
@@ -1103,6 +1191,11 @@ static int pentest_parse_args(int           argc,
         case 'h':
             *help_out = 1;
             return 0;
+        case 'i':
+            if (install_out != NULL) {
+                *install_out = true;
+            }
+            break;
         case '?':
         default:
             if (optopt != 0) {
@@ -1145,6 +1238,7 @@ int main(int argc, char **argv)
     const char       *cfg_path      = NULL;
     const char       *target        = NULL;
     int               help_req      = 0;
+    bool              install_req   = false;
     int               rc            = 1;
 
     memset(&ctx, 0, sizeof(ctx));
@@ -1153,7 +1247,7 @@ int main(int argc, char **argv)
     memset(&aops, 0, sizeof(aops));
     memset(&loop_ops, 0, sizeof(loop_ops));
 
-    if (pentest_parse_args(argc, argv, &cfg_path, &target, &help_req) != 0) {
+    if (pentest_parse_args(argc, argv, &cfg_path, &target, &install_req, &help_req) != 0) {
         return 1;
     }
     if (help_req) {
@@ -1192,7 +1286,7 @@ int main(int argc, char **argv)
 
     /* Ensure the Kali sandbox container and 
      * local 127.0.0.1:5000 HTTP MCP API are running */
-    if (lib_unlikely(pentest_sandbox_ready() != 0)) {
+    if (lib_unlikely(pentest_sandbox_ready(install_req) != 0)) {
         goto cleanup;
     }
 
@@ -1229,6 +1323,10 @@ int main(int argc, char **argv)
         goto cleanup;
     }
 
+    /**
+     * Initialize the skill registry and load any built-in or configured skills.
+     * This allows the agent to have specialized capabilities for penetration testing.
+     */
     if (lib_unlikely(pentest_init_skills(&cfg.skill, &ctx.skills) != 0)) {
         goto cleanup;
     }
