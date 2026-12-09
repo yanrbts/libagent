@@ -25,19 +25,28 @@
 
 #define PENTEST_MAX_MSGS 48u
 
-typedef struct pentest_msg_item {
-    lib_llm_role_t       role;
-    char                *content;
-    char                *tool_call_id;
-    char                *name;
-    lib_llm_tool_call_t *tool_calls;
-    size_t               tool_count;
-} pentest_msg_item_t;
+static const char pt_sys_prompt[] =
+    "You are an autonomous penetration testing operator operating strictly within "
+    "the authorized engagement scope.\n\n"
+    "Operational Rules:\n"
+    "1. Scope Enforcement: Never scan, probe, or interact with hosts, domains, or "
+    "CIDRs outside the explicitly authorized scope. Abort and report if a target "
+    "resolves outside scope.\n"
+    "2. Methodology: Follow a structured workflow—passive/active reconnaissance, "
+    "service enumeration, vulnerability verification, and evidence collection. "
+    "Validate findings with minimal-impact proof rather than destructive actions.\n"
+    "3. Tool Execution: Use `sandbox_exec` or registered Kali MCP tools. Pass "
+    "explicit timeouts, bounded port/rate flags, and non-interactive arguments "
+    "(e.g., `-Pn`, `--batch`, `-T3`) to prevent hanging or noisy floods. Avoid "
+    "redundant scans when prior output already answers the question.\n"
+    "4. Reporting: Conclude with a concise, technical report covering Executive "
+    "Summary, Target & Scope, Confirmed Findings (with severity, affected asset, "
+    "and reproduction evidence), and Actionable Remediation.";
 
 typedef struct pentest_mcp_call_ctx {
     lib_mcp_ctx_t *mcp;
     char          *tool_name;
-} pentest_mcp_call_ctx_t;
+} pt_mcp_call_ctx_t;
 
 /**
  * Runtime application context holding subsystem handles, configuration references,
@@ -53,7 +62,7 @@ typedef struct pentest_app_ctx {
     lib_mcp_ctx_t          *mcp;           /* MCP stdio client session connected to Kali sandbox */
     lib_mcp_tool_t         *mcp_tools;     /* Remote MCP tool metadata array fetched via lib_mcp_tools */
     size_t                  mcp_tool_cnt;  /* Number of elements in mcp_tools */
-    pentest_mcp_call_ctx_t *mcp_call_ctxs; /* Per-tool callback contexts passed as tool_ctx */
+    pt_mcp_call_ctx_t      *mcp_call_ctxs; /* Per-tool callback contexts passed as tool_ctx */
 
     const char             *agent_name;    /* Logical name of this agent in the loop; non-NULL during run */
     const char             *role_tag;      /* Role/skill tag injected into prompt/context; optional */
@@ -63,12 +72,12 @@ typedef struct pentest_app_ctx {
     int                     task_loaded;   /* Non-zero once initial task and system/user prompts are seeded */
     int                     finalized;     /* Non-zero once a final assistant response has been produced */
     char                    target[256];   /* Normalized target string popped from the agent inbox */
-    pentest_msg_item_t      history[PENTEST_MAX_MSGS]; /* Ordered chat history (system, user, assistant, tool) */
+    lib_llm_msg_t           history[PENTEST_MAX_MSGS]; /* Ordered chat history (system, user, assistant, tool) */
     size_t                  hist_cnt;      /* Number of active entries currently stored in history */
     lib_llm_tool_call_t    *pending_calls; /* Heap array of tool calls awaiting execution in the current turn */
     size_t                  pending_cnt;   /* Number of elements in pending_calls */
     char                    final_report[8192]; /* Buffer storing the final summary/report text */
-} pentest_app_ctx_t;
+} pt_ctx_t;
 
 /**
  * Print CLI usage instructions to standard output.
@@ -217,7 +226,7 @@ static lib_llm_tool_call_t *pentest_dup_calls(const lib_llm_tool_call_t *src, si
  * @param[in,out] items  Message items to release (NULL-safe).
  * @param[in]     cnt    Number of items in items.
  */
-static void pentest_free_msgs(pentest_msg_item_t *items, size_t cnt)
+static void pentest_free_msgs(lib_llm_msg_t *items, size_t cnt)
 {
     size_t i = 0u;
 
@@ -225,9 +234,9 @@ static void pentest_free_msgs(pentest_msg_item_t *items, size_t cnt)
         return;
     }
     for (i = 0u; i < cnt; i++) {
-        free(items[i].content);
-        free(items[i].tool_call_id);
-        free(items[i].name);
+        free((void *)items[i].content);
+        free((void *)items[i].tool_call_id);
+        free((void *)items[i].name);
         pentest_free_calls(items[i].tool_calls, items[i].tool_count);
     }
 }
@@ -239,7 +248,7 @@ static void pentest_free_msgs(pentest_msg_item_t *items, size_t cnt)
  * @param[in,out] ctx  Application context holding message history.
  * @return             0 on success, or -1 if no evictable turn boundary exists.
  */
-static int pentest_compact_history(pentest_app_ctx_t *ctx)
+static int pentest_compact_history(pt_ctx_t *ctx)
 {
     size_t keep_head = (ctx->hist_cnt >= 2u) ? 2u : ctx->hist_cnt;
     size_t drop_cnt  = 0u;
@@ -289,7 +298,7 @@ static int pentest_compact_history(pentest_app_ctx_t *ctx)
  * @param[in]     call_cnt      Number of elements in calls.
  * @return                      0 on success, or -1 on error.
  */
-static int pentest_add_msg(pentest_app_ctx_t          *ctx,
+static int pentest_add_msg(pt_ctx_t           *ctx,
                            lib_llm_role_t               role,
                            const char                  *content,
                            const char                  *tool_call_id,
@@ -297,8 +306,8 @@ static int pentest_add_msg(pentest_app_ctx_t          *ctx,
                            const lib_llm_tool_call_t   *calls,
                            size_t                       call_cnt)
 {
-    pentest_msg_item_t *item = NULL;
-    int                 oom  = 0;
+    lib_llm_msg_t *item = NULL;
+    int            oom  = 0;
 
     if (lib_unlikely(ctx == NULL)) {
         return -1;
@@ -350,7 +359,7 @@ static int pentest_add_msg(pentest_app_ctx_t          *ctx,
  *
  * @param[in,out] ctx  Context whose run-scoped state should be cleared (NULL-safe).
  */
-static void pentest_reset_run_state(pentest_app_ctx_t *ctx)
+static void pentest_reset_run_state(pt_ctx_t *ctx)
 {
     if (ctx == NULL) {
         return;
@@ -433,20 +442,99 @@ static lib_llm_err_t pentest_llm_post_cb(void          *io_ctx,
 }
 
 /**
- * Pull a task message from the agent loop inbox once and seed initial prompts.
- *
- * @param[in,out] ctx  Agent application context.
- * @return             0 on success or when no task is queued, -1 on OOM.
+ * Build a heap-allocated system prompt combining the static base prompt,
+ * optional role/scope metadata, and active skill instructions.
+ * Caller must free() the returned string.
  */
-static int pentest_consume_inbox_if_needed(pentest_app_ctx_t *ctx)
+static char *pt_build_sys_prompt(const pt_ctx_t *ctx)
+{
+    const char *role         = NULL;
+    const char *scope        = NULL;
+    char       *skill_prompt = NULL;
+    const char *skill_part   = "";
+    const char *role_hdr     = "";
+    const char *role_val     = "";
+    const char *scope_hdr    = "";
+    const char *scope_val    = "";
+    const char *skill_sep    = "";
+    char       *out          = NULL;
+    int         needed       = 0;
+
+    if (ctx == NULL) {
+        return NULL;
+    }
+
+    if (ctx->role_tag != NULL && ctx->role_tag[0] != '\0') {
+        role     = ctx->role_tag;
+        role_hdr = "\nRole: ";
+        role_val = role;
+    }
+
+    if (ctx->allowed_scope != NULL && ctx->allowed_scope[0] != '\0') {
+        scope     = ctx->allowed_scope;
+        scope_hdr = "\nAuthorized scope: ";
+        scope_val = scope;
+    }
+
+    if (ctx->skills != NULL) {
+        if (lib_skill_build_prompt(ctx->skills, "\n\n", &skill_prompt) != LIB_SKILL_OK ||
+            skill_prompt == NULL || skill_prompt[0] == '\0') {
+            free(skill_prompt);
+            skill_prompt = NULL;
+        } else {
+            skill_part = skill_prompt;
+            skill_sep  = "\n\n";
+        }
+    }
+
+    /**
+     * Compute the required buffer size for the combined system prompt, including
+     * the static base prompt, optional role/scope lines, and skill instructions.
+     * Use snprintf(NULL, 0) to calculate the length without writing to a buffer.
+     * Allocate the buffer and format the final prompt string.
+     * Free the temporary skill_prompt after copying its content.
+     * Return the heap-allocated prompt string, or NULL on allocation failure.
+     */
+    needed = snprintf(NULL, 0u, "%s%s%s%s%s%s%s",
+                      pt_sys_prompt,
+                      role_hdr, role_val,
+                      scope_hdr, scope_val,
+                      skill_sep, skill_part);
+    if (needed < 0) {
+        free(skill_prompt);
+        return NULL;
+    }
+
+    out = (char *)malloc((size_t)needed + 1u);
+    if (lib_unlikely(out == NULL)) {
+        free(skill_prompt);
+        return NULL;
+    }
+
+    (void)snprintf(out, (size_t)needed + 1u, "%s%s%s%s%s%s%s",
+                   pt_sys_prompt,
+                   role_hdr, role_val,
+                   scope_hdr, scope_val,
+                   skill_sep, skill_part);
+
+    free(skill_prompt);
+    return out;
+}
+
+/**
+ * Pop a task target from the agent inbox once and seed initial system and user messages.
+ *
+ * @return 0 on success or when no valid task is available, -1 on allocation failure.
+ */
+static int pt_seed_task_if_needed(pt_ctx_t *ctx)
 {
     lib_loop_msg_t msg;
-    char           sys_buf[2048];
-    char           user_buf[1024];
-    const char    *skill_hint = "";
-    size_t         n          = 0u;
+    char          *sys_prompt = NULL;
+    char           user_buf[1024] = {0};
+    size_t         n = 0u;
 
-    if (ctx->task_loaded || ctx->loop == NULL || ctx->agent_name == NULL) {
+    /* Only seed once per task; no-op when loop/agent context is not ready. */
+    if (ctx == NULL || ctx->task_loaded || ctx->loop == NULL || ctx->agent_name == NULL) {
         return 0;
     }
 
@@ -455,105 +543,46 @@ static int pentest_consume_inbox_if_needed(pentest_app_ctx_t *ctx)
         return 0;
     }
 
-    n = (msg.len < sizeof(ctx->target) - 1u) ? msg.len : (sizeof(ctx->target) - 1u);
-    if (msg.payload != NULL && n > 0u) {
+    /* Normalize payload into a NUL-terminated target string and always release msg resources. */
+    if (msg.payload != NULL && msg.len > 0u) {
+        n = (msg.len < sizeof(ctx->target) - 1u) ? msg.len : (sizeof(ctx->target) - 1u);
         memcpy(ctx->target, msg.payload, n);
     }
     ctx->target[n] = '\0';
     pentest_trim_str(ctx->target);
     lib_loop_msg_cleanup(&msg);
 
+    /* Ignore empty or whitespace-only payloads so invalid tasks do not pollute history. */
     if (ctx->target[0] == '\0') {
         return 0;
     }
 
-    if (ctx->skills != NULL) {
-        skill_hint = (ctx->role_tag != NULL) ? ctx->role_tag : "pentest";
+    sys_prompt = pt_build_sys_prompt(ctx);
+    if (lib_unlikely(sys_prompt == NULL)) {
+        return -1;
     }
-
-    (void)snprintf(sys_buf, sizeof(sys_buf),
-                   "You are a disciplined penetration testing agent (%s). "
-                   "Authorized scope: %s. Use sandbox_exec or registered Kali MCP "
-                   "tools for authorized commands, keep commands concise and "
-                   "targeted, and provide a structured summary when complete.",
-                   skill_hint,
-                   ctx->allowed_scope ? ctx->allowed_scope : "");
 
     (void)snprintf(user_buf, sizeof(user_buf),
                    "Target input: %s\nAuthorized scope: %s",
                    ctx->target,
                    ctx->allowed_scope ? ctx->allowed_scope : "");
 
-    if (pentest_add_msg(ctx, LIB_LLM_ROLE_SYSTEM, sys_buf, NULL, NULL, NULL, 0u) != 0 ||
+    /* Seed system and user prompts atomically; fail before marking task_loaded on OOM. */
+    if (pentest_add_msg(ctx, LIB_LLM_ROLE_SYSTEM, sys_prompt, NULL, NULL, NULL, 0u) != 0 ||
         pentest_add_msg(ctx, LIB_LLM_ROLE_USER, user_buf, NULL, NULL, NULL, 0u) != 0) {
+        free(sys_prompt);
         return -1;
     }
 
+    free(sys_prompt);
     ctx->task_loaded = 1;
     return 0;
 }
 
 /**
- * Build the temporary LLM message array with enabled skill instructions prepended
- * as a leading system message when available.
- *
- * Caller must free *out_msgs and *out_skill_prompt after lib_llm_chat returns.
+ * Agent LLM turn callback advancing conversation state and capturing tool calls
+ * or the final report.
  */
-static int pentest_build_llm_msgs(const pentest_app_ctx_t  *ctx,
-                                  lib_llm_msg_t     **out_msgs,
-                                  size_t             *out_cnt,
-                                  char              **out_skill_prompt)
-{
-    char          *skill_prompt = NULL;
-    size_t         extra_sys    = 0u;
-    size_t         total_cnt    = 0u;
-    size_t         idx          = 0u;
-    size_t         i            = 0u;
-    lib_llm_msg_t *msgs         = NULL;
-
-    *out_msgs         = NULL;
-    *out_cnt          = 0u;
-    *out_skill_prompt = NULL;
-
-    if (ctx->skills != NULL &&
-        lib_skill_build_prompt(ctx->skills, "\n\n", &skill_prompt) == LIB_SKILL_OK &&
-        skill_prompt != NULL && skill_prompt[0] != '\0') {
-        extra_sys = 1u;
-    }
-
-    if (extra_sys > SIZE_MAX - ctx->hist_cnt) {
-        free(skill_prompt);
-        return -1;
-    }
-    total_cnt = extra_sys + ctx->hist_cnt;
-
-    msgs = (lib_llm_msg_t *)calloc(total_cnt, sizeof(*msgs));
-    if (lib_unlikely(msgs == NULL)) {
-        free(skill_prompt);
-        return -1;
-    }
-
-    if (extra_sys > 0u) {
-        msgs[idx].role    = LIB_LLM_ROLE_SYSTEM;
-        msgs[idx].content = skill_prompt;
-        idx++;
-    }
-
-    for (i = 0u; i < ctx->hist_cnt; i++) {
-        msgs[idx + i].role         = ctx->history[i].role;
-        msgs[idx + i].content      = ctx->history[i].content;
-        msgs[idx + i].tool_call_id = ctx->history[i].tool_call_id;
-        msgs[idx + i].name         = ctx->history[i].name;
-        msgs[idx + i].tool_calls   = ctx->history[i].tool_calls;
-        msgs[idx + i].tool_count   = ctx->history[i].tool_count;
-    }
-
-    *out_msgs         = msgs;
-    *out_cnt          = total_cnt;
-    *out_skill_prompt = skill_prompt;
-    return 0;
-}
-
 /**
  * Agent LLM turn callback advancing conversation state and capturing tool calls
  * or the final report.
@@ -563,15 +592,12 @@ static lib_agent_err_t pentest_on_llm(void                  *user_ctx,
                                       size_t                 step_idx,
                                       lib_agent_turn_kind_t *out_kind)
 {
-    pentest_app_ctx_t  *ctx          = (pentest_app_ctx_t *)user_ctx;
-    lib_llm_msg_t      *msgs         = NULL;
-    char               *skill_prompt = NULL;
-    size_t              msg_cnt      = 0u;
-    lib_llm_tool_def_t *defs         = NULL;
-    size_t              def_cnt      = 0u;
+    pt_ctx_t           *ctx     = (pt_ctx_t *)user_ctx;
+    lib_llm_tool_def_t *defs    = NULL;
+    size_t              def_cnt = 0u;
     lib_llm_res_t       res;
-    lib_tool_err_t      trc          = LIB_TOOL_OK;
-    lib_llm_err_t       lrc          = LIB_LLM_OK;
+    lib_tool_err_t      trc     = LIB_TOOL_OK;
+    lib_llm_err_t       lrc     = LIB_LLM_OK;
 
     (void)agent_name;
     (void)step_idx;
@@ -585,61 +611,61 @@ static lib_agent_err_t pentest_on_llm(void                  *user_ctx,
         return LIB_AGENT_ERR_ARG;
     }
 
+    /* Discard stale pending tool calls from any interrupted prior turn. */
     if (ctx->pending_calls != NULL) {
         pentest_free_calls(ctx->pending_calls, ctx->pending_cnt);
         ctx->pending_calls = NULL;
         ctx->pending_cnt   = 0u;
     }
 
-    if (lib_unlikely(pentest_consume_inbox_if_needed(ctx) != 0)) {
+    if (lib_unlikely(pt_seed_task_if_needed(ctx) != 0)) {
         return LIB_AGENT_ERR_MEM;
     }
 
+    /* No active task or already finalized: return FINAL without invoking LLM. */
     if (!ctx->task_loaded || ctx->finalized || ctx->hist_cnt == 0u) {
         *out_kind = LIB_AGENT_TURN_FINAL;
         return LIB_AGENT_OK;
     }
 
-    if (lib_unlikely(pentest_build_llm_msgs(ctx, &msgs, &msg_cnt, &skill_prompt) != 0)) {
-        lib_err_emit_msg(LIB_ERR_DOM_AGENT, LIB_ERR_NOMEM,
-                         "failed to build LLM message array");
-        return LIB_AGENT_ERR_MEM;
-    }
-
     trc = lib_tool_llm_defs(ctx->tools, &defs, &def_cnt);
     if (lib_unlikely(trc != LIB_TOOL_OK)) {
-        free(skill_prompt);
-        free(msgs);
         return LIB_AGENT_ERR_LLM;
     }
 
-    lrc = lib_llm_chat(ctx->llm, msgs, msg_cnt, defs, def_cnt, &res);
+    /* Borrow ctx->history directly; system/skill prompts were seeded into history. */
+    lrc = lib_llm_chat(ctx->llm, ctx->history, ctx->hist_cnt, defs, def_cnt, &res);
     lib_tool_free_defs(defs, def_cnt);
-    free(skill_prompt);
-    free(msgs);
 
     if (lib_unlikely(lrc != LIB_LLM_OK)) {
         lib_llm_free_res(&res);
         return LIB_AGENT_ERR_LLM;
     }
 
+    /* Tool turn: record assistant message and queue calls for pentest_on_tools. */
     if (res.tool_calls != NULL && res.tool_count > 0u) {
-        if (lib_unlikely(pentest_add_msg(ctx, LIB_LLM_ROLE_ASSISTANT, res.text,
-                                         NULL, NULL, res.tool_calls,
-                                         res.tool_count) != 0)) {
+        lib_llm_tool_call_t *dup = pentest_dup_calls(res.tool_calls, res.tool_count);
+        if (lib_unlikely(dup == NULL)) {
             lib_llm_free_res(&res);
             return LIB_AGENT_ERR_MEM;
         }
-        ctx->pending_calls = pentest_dup_calls(res.tool_calls, res.tool_count);
-        ctx->pending_cnt   = (ctx->pending_calls != NULL) ? res.tool_count : 0u;
-        lib_llm_free_res(&res);
-        if (lib_unlikely(ctx->pending_calls == NULL)) {
+
+        if (lib_unlikely(pentest_add_msg(ctx, LIB_LLM_ROLE_ASSISTANT, res.text,
+                                         NULL, NULL, res.tool_calls,
+                                         res.tool_count) != 0)) {
+            pentest_free_calls(dup, res.tool_count);
+            lib_llm_free_res(&res);
             return LIB_AGENT_ERR_MEM;
         }
+
+        ctx->pending_calls = dup;
+        ctx->pending_cnt   = res.tool_count;
+        lib_llm_free_res(&res);
         *out_kind = LIB_AGENT_TURN_TOOLS;
         return LIB_AGENT_OK;
     }
 
+    /* Final turn: persist report, append assistant response, and hand off if configured. */
     if (res.text != NULL) {
         (void)snprintf(ctx->final_report, sizeof(ctx->final_report), "%s", res.text);
         if (lib_unlikely(pentest_add_msg(ctx, LIB_LLM_ROLE_ASSISTANT, res.text,
@@ -648,6 +674,7 @@ static lib_agent_err_t pentest_on_llm(void                  *user_ctx,
             return LIB_AGENT_ERR_MEM;
         }
         if (ctx->loop != NULL && ctx->next_agent != NULL && ctx->next_agent[0] != '\0') {
+            /* Best-effort downstream handoff; do not fail final report on send error. */
             (void)lib_loop_send(ctx->loop, ctx->agent_name, ctx->next_agent,
                                 LIB_LOOP_MSG_HANDOFF, ctx->final_report,
                                 strlen(ctx->final_report), 1, NULL);
@@ -669,7 +696,7 @@ static lib_agent_err_t pentest_on_tools(void       *user_ctx,
                                         size_t     *out_calls,
                                         size_t     *out_errors)
 {
-    pentest_app_ctx_t *ctx    = (pentest_app_ctx_t *)user_ctx;
+    pt_ctx_t *ctx    = (pt_ctx_t *)user_ctx;
     size_t             i      = 0u;
     size_t             calls  = 0u;
     size_t             errors = 0u;
@@ -749,7 +776,7 @@ static lib_tool_err_t pentest_mcp_tool_cb(const lib_tool_call_t *call,
                                           void                  *tool_ctx,
                                           lib_tool_res_t        *out_res)
 {
-    pentest_mcp_call_ctx_t *mctx = (pentest_mcp_call_ctx_t *)tool_ctx;
+    pt_mcp_call_ctx_t *mctx = (pt_mcp_call_ctx_t *)tool_ctx;
     lib_mcp_res_t           mres;
     lib_mcp_err_t           mrc  = LIB_MCP_OK;
     const char             *args = "{}";
@@ -798,7 +825,7 @@ static lib_tool_err_t pentest_mcp_tool_cb(const lib_tool_call_t *call,
 /**
  * Register discovered MCP tools into ctx->tools with optional config overrides.
  */
-static int pentest_register_mcp_tools(pentest_app_ctx_t *ctx,
+static int pentest_register_mcp_tools(pt_ctx_t *ctx,
                                       const lib_cfg_t   *cfg)
 {
     size_t i   = 0u;
@@ -809,7 +836,7 @@ static int pentest_register_mcp_tools(pentest_app_ctx_t *ctx,
         return 0;
     }
 
-    ctx->mcp_call_ctxs = (pentest_mcp_call_ctx_t *)calloc(
+    ctx->mcp_call_ctxs = (pt_mcp_call_ctx_t *)calloc(
         ctx->mcp_tool_cnt, sizeof(*ctx->mcp_call_ctxs));
     if (lib_unlikely(ctx->mcp_call_ctxs == NULL)) {
         lib_err_emit_msg(LIB_ERR_DOM_TOOL, LIB_ERR_NOMEM,
@@ -871,7 +898,7 @@ static int pentest_register_mcp_tools(pentest_app_ctx_t *ctx,
 /**
  * Register built-in tools and MCP tools into ctx->tools.
  */
-static int pentest_register_tools(pentest_app_ctx_t *ctx,
+static int pentest_register_tools(pt_ctx_t *ctx,
                                   const lib_cfg_t   *cfg)
 {
     // lib_tool_spec_t                tspec;
@@ -923,7 +950,7 @@ static int pentest_register_tools(pentest_app_ctx_t *ctx,
  * Tear down agent, loop, tool registry, MCP session, sandbox executor,
  * LLM, HTTP handles, and configuration memory in reverse dependency order.
  */
-static void pentest_teardown(pentest_app_ctx_t *ctx,
+static void pentest_teardown(pt_ctx_t *ctx,
                              lib_agent_t       *agent,
                              lib_cfg_t         *cfg)
 {
@@ -1070,7 +1097,7 @@ static int pentest_sandbox_ready(bool force_build)
  * @param[in,out] ctx Application context receiving mcp handle and tool list.
  * @return            0 on success, or -1 on failure.
  */
-static int pentest_open_mcp(pentest_app_ctx_t *ctx)
+static int pentest_open_mcp(pt_ctx_t *ctx)
 {
     static const char *const mcp_argv[] = {
         "docker", "exec", "-i", "kali-sandbox",
@@ -1227,7 +1254,7 @@ int main(int argc, char **argv)
 {
     
 
-    pentest_app_ctx_t ctx;
+    pt_ctx_t ctx;
     lib_cfg_t         cfg;
     lib_mcp_cfg_t     mcfg;
     lib_agent_t      *agent         = NULL;
